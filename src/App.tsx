@@ -1,6 +1,6 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArrowLeft, ArrowRight, Braces, Check, ChevronDown, ChevronRight, CircleHelp, FileJson, Files, Folder, FolderOpen, Info, ListTree, Loader2, MoreHorizontal, PanelBottom, Search, Settings, ShieldCheck, Trash2, Upload, X } from 'lucide-react';
-import { JsonEditor, type JsonEditorHandle, type NavigationTarget } from './JsonEditor';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { ArrowLeft, ArrowRight, Braces, Check, ChevronDown, ChevronRight, CircleHelp, FileJson, Files, Folder, FolderOpen, Info, ListTree, Loader2, MoreHorizontal, PanelBottom, Pencil, Redo2, RotateCcw, Search, Settings, ShieldCheck, Trash2, Undo2, Upload, X } from 'lucide-react';
+import { JsonEditor, type EditorStatus, type JsonEditorHandle, type NavigationTarget } from './JsonEditor';
 import { PositionIndicator, type PositionIndicatorHandle } from './PositionIndicator';
 import { ChapterOutline, ChapterQuickList } from './ChapterLists';
 import { Modal } from './Modal';
@@ -11,9 +11,11 @@ import { chunkBook, buildDocument, findChunkAtOffset, getReadingSections } from 
 import { importBook } from './lib/importers';
 import { deleteBook, getBooks, getProgress, readActiveBook, readSettings, saveBook, saveProgress, writeActiveBook, writeSettings } from './lib/storage';
 import { READING_SHORTCUTS, getReadingDirection, readingKeyLabel } from './lib/reading-shortcut';
+import { applyColorTheme } from './lib/color-theme';
+import { normalizeBodyLength, normalizeWorkInterval } from './lib/reading-rhythm';
 import { demoBook } from './data/demo';
 import templateData from './data/config-template.json';
-import type { Book, Chapter, DocumentModel, ReaderSettings, ReadingDirection } from './types';
+import type { Book, Chapter, DocumentModel, ReaderSettings, ReadingDirection, TextChunk } from './types';
 
 type ModalName = 'import' | 'settings' | 'quick' | 'help' | null;
 type TabName = 'reader' | 'schema' | 'settings';
@@ -40,6 +42,7 @@ export default function App() {
   const [activeBookId, setActiveBookId] = useState(demoBook.id);
   const [settings, setSettings] = useState<ReaderSettings>(readSettings);
   const [activeTab, setActiveTab] = useState<TabName>('reader');
+  const [editorStatus, setEditorStatus] = useState<EditorStatus>({ editing: false, modified: false, canUndo: false, canRedo: false });
   const [modal, setModal] = useState<ModalName>(null);
   const [busy, setBusy] = useState(false);
   const [importMessage, setImportMessage] = useState('');
@@ -78,13 +81,24 @@ export default function App() {
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveFailureShown = useRef(false);
   const parkedRef = useRef(false);
+  const chunkCache = useRef<{ book: Book; bodyLength: number; chunks: TextChunk[] } | null>(null);
+  const chunksFor = useCallback((source: Book, bodyLength: number) => {
+    const cached = chunkCache.current;
+    if (cached && cached.book.id === source.id && cached.book.text === source.text
+      && cached.book.chapters === source.chapters && cached.bodyLength === bodyLength) return cached.chunks;
+    const result = chunkBook(source, bodyLength);
+    chunkCache.current = { book: source, bodyLength, chunks: result };
+    return result;
+  }, []);
   parkedRef.current = parked;
   const allBooks = useMemo(() => [demoBook, ...books], [books]);
   const book = allBooks.find(item => item.id === activeBookId) ?? demoBook;
   const displayFormat = getDisplayFormat(settings.displayFormat);
   const readerFileName = displayFileName(book.alias, settings.displayFormat);
   const readerFolder = formatFolder[settings.displayFormat];
-  const chunks = useMemo(() => chunkBook(book), [book.id, book.text, book.chapters]);
+  const chunks = useMemo(() => chunksFor(book, settings.bodyLength), [book.id, book.text, book.chapters, settings.bodyLength, chunksFor]);
+  const chunksRef = useRef(chunks);
+  chunksRef.current = chunks;
   const sections = useMemo(() => getReadingSections(book, chunks), [book, chunks]);
   // Only explicit navigation chooses a section. Scroll reports update the
   // bookmark, never the chapter that is allowed into this document.
@@ -94,19 +108,22 @@ export default function App() {
   const sourceStart = currentSection?.offset ?? 0;
   const sourceEnd = currentSection?.endOffset ?? book.text.length;
   const desiredGap = Math.max(
-    { comfortable: 40, sparse: 60, 'extra-sparse': 90 }[settings.density],
+    40,
     Math.ceil(Math.max(300, windowHeight - 150) / (settings.fontSize * 1.65) * 1.15) + 6,
   );
   const gapRef = useRef(desiredGap);
-  if (!parked) gapRef.current = desiredGap;
+  if (!parked && !editorStatus.editing && !editorStatus.modified) gapRef.current = desiredGap;
   const minimumGap = gapRef.current;
-  const readingModel = useMemo(() => buildDocument(book, chunks, { start: windowStart, count: WINDOW_SIZE, rangeStart, rangeEnd, minGapLines: minimumGap, density: settings.density, format: settings.displayFormat }), [book.id, chunks, windowStart, rangeStart, rangeEnd, minimumGap, settings.density, settings.displayFormat]);
+  const readingModel = useMemo(() => buildDocument(book, chunks, { start: windowStart, count: WINDOW_SIZE, rangeStart, rangeEnd, minGapLines: minimumGap, workInterval: settings.workInterval, format: settings.displayFormat }), [book.id, chunks, windowStart, rangeStart, rangeEnd, minimumGap, settings.workInterval, settings.displayFormat]);
   const auxiliaryModel = useMemo<DocumentModel>(() => ({
-    text: JSON.stringify(activeTab === 'settings' ? { editor: { fontSize: settings.fontSize, wordWrap: 'on', readOnly: true, displayFormat: settings.displayFormat }, workspace: { storage: 'local', density: settings.density, outlineLabels: settings.showChapterTitles ? 'title' : 'symbol' } } : templateData.data.list.find(item => item.id === '114761')?.input_schema, null, 2),
+    text: JSON.stringify(activeTab === 'settings' ? { editor: { fontSize: settings.fontSize, wordWrap: 'on', displayFormat: settings.displayFormat }, workspace: { storage: 'local', sampleLength: settings.bodyLength, recordSpacing: settings.workInterval, outlineLabels: settings.showChapterTitles ? 'title' : 'symbol' } } : templateData.data.list.find(item => item.id === '114761')?.input_schema, null, 2),
     format: 'json',
     slots: [], parkingZones: [], windowStart: 0, windowEnd: 0, totalChunks: 0,
-  }), [activeTab, settings]);
+  }), [activeTab, settings.fontSize, settings.displayFormat, settings.bodyLength, settings.workInterval, settings.showChapterTitles]);
   const model = activeTab === 'reader' ? readingModel : auxiliaryModel;
+  const documentKey = JSON.stringify(activeTab === 'reader'
+    ? [book.id, activeTab, settings.displayFormat, model.windowStart, model.windowEnd, rangeStart, rangeEnd, settings.bodyLength, settings.workInterval, minimumGap]
+    : [book.id, activeTab]);
   const currentChunk = Math.max(rangeStart, Math.min(rangeEnd - 1, findChunkAtOffset(chunks, sourceOffset)));
   const chapterItems = useMemo(() => sections.map((chapter, index) => ({ chapter, index, alias: 'section_' + String(index + 1).padStart(3, '0'), searchTitle: chapter.title.toLocaleLowerCase() })), [sections]);
   const filteredChapters = useMemo(() => {
@@ -158,7 +175,7 @@ export default function App() {
     const restore = (offset: number) => {
       if (!alive || restoreVersion.current !== version) return;
       const bounded = Math.max(0, Math.min(offset, Math.max(0, book.text.length - 1)));
-      const index = Math.max(0, findChunkAtOffset(chunks, bounded));
+      const index = Math.max(0, findChunkAtOffset(chunksRef.current, bounded));
       sourceOffsetRef.current = bounded;
       setSourceOffset(bounded);
       setWindowStart(Math.max(0, index - 5));
@@ -176,7 +193,7 @@ export default function App() {
         void persistProgress(book.id, sourceOffsetRef.current).catch(() => {});
       }
     };
-  }, [book.id, chunks, hydrated, persistProgress]);
+  }, [book.id, book.text, book.chapters, hydrated, persistProgress]);
 
   useEffect(() => {
     if (readyBook.current !== book.id) return;
@@ -197,6 +214,7 @@ export default function App() {
   useEffect(() => {
     if (!writeSettings(settings)) log('Settings are available for this session only', true);
   }, [settings, log]);
+  useLayoutEffect(() => { applyColorTheme(settings.colorTheme); }, [settings.colorTheme]);
   useEffect(() => {
     const flush = () => {
       if (readyBook.current === book.id) void persistProgress(book.id, sourceOffsetRef.current).catch(() => {});
@@ -257,18 +275,33 @@ export default function App() {
       : direction > 0 ? '已到文件末尾' : '已到文件开头');
   };
   const changeSettings = (update: Partial<ReaderSettings>) => {
+    const normalized = {
+      ...update,
+      ...(update.bodyLength !== undefined ? { bodyLength: normalizeBodyLength(update.bodyLength) } : {}),
+      ...(update.workInterval !== undefined ? { workInterval: normalizeWorkInterval(update.workInterval) } : {}),
+    };
+    const nextLength = normalized.bodyLength ?? settings.bodyLength;
+    const repartition = nextLength !== settings.bodyLength;
+    // Compute new indices before rendering the new segments, so even a later
+    // chapter never renders against the previous partition's chapter bounds.
+    const nextChunks = repartition ? chunksFor(book, nextLength) : chunks;
     editor.current?.cancelReadingSteps();
     if (parked) editor.current?.resume();
     // Changes in padding or wrapped line height invalidate pixel anchors.
     // A format switch also uses source positions, never another view's line or pixel offset.
     const offset = Math.max(sourceStart, Math.min(sourceOffsetRef.current, Math.max(sourceStart, sourceEnd - 1)));
-    const index = Math.max(rangeStart, Math.min(rangeEnd - 1, findChunkAtOffset(chunks, offset)));
-    setNavigation({ key: sequence.current++, chunkIndex: index, sourceOffset: offset, mode: 'read', restoreTop: update.displayFormat !== undefined });
-    if (update.displayFormat !== undefined) setActiveTab('reader');
+    const index = Math.max(0, findChunkAtOffset(nextChunks, offset));
+    if (repartition || index < readingModel.windowStart || index >= readingModel.windowEnd) {
+      setWindowStart(Math.max(0, index - 5));
+    }
+    const rhythmChanged = normalized.bodyLength !== undefined || normalized.workInterval !== undefined;
+    setNavigation({ key: sequence.current++, chunkIndex: index, sourceOffset: offset, mode: 'read', restoreTop: normalized.displayFormat !== undefined || rhythmChanged });
+    if (normalized.displayFormat !== undefined) setActiveTab('reader');
     setParked(false);
-    setSettings(previous => ({ ...previous, ...update }));
+    setSettings(previous => ({ ...previous, ...normalized }));
   };
   const toggleParking = () => {
+    editor.current?.stopEditing();
     if (activeTab !== 'reader') { setActiveTab('reader'); setNavigation({ key: sequence.current++, chunkIndex: currentChunk, sourceOffset: sourceOffsetRef.current, mode: 'read' }); return; }
     if (parked) {
       editor.current?.resume();
@@ -291,21 +324,48 @@ export default function App() {
   const moveReading = (direction: ReadingDirection) => {
     if (activeTab !== 'reader') return;
     if (parked) { toggleParking(); return; }
-    if (editor.current?.moveReading(direction) === 'end') {
-      notify(currentSection
-        ? direction > 0 ? '已到当前章节末尾，可从大纲选择下一章' : '已到当前章节开头，可从大纲选择上一章'
-        : direction > 0 ? '已到文件末尾' : '已到文件开头');
+    editor.current?.moveReading(direction);
+  };
+  const onReadingEnd = (direction: ReadingDirection, confirmed: boolean) => {
+    if (activeTab !== 'reader' || editorStatus.editing) return false;
+    if (direction < 0) {
+      notify(currentSection ? '已到当前章节开头，可从大纲选择上一章' : '已到文件开头');
+      return false;
     }
+    const nextSection = currentSection ? sections[sections.indexOf(currentSection) + 1] : undefined;
+    if (!nextSection) {
+      notify(currentSection ? '已到全书末尾' : '已到文件末尾');
+      return false;
+    }
+    if (!confirmed) {
+      notify('已到当前章节末尾，再按一次 ' + readingKeyLabel(settings.readingKey) + ' 进入下一章');
+      return false;
+    }
+    setToast('');
+    moveTo(nextSection.offset, true, true, 1);
+    return true;
   };
 
   keyboardHandler.current = (event: KeyboardEvent) => {
-    if (modal) return;
+    if (modal || event.defaultPrevented || event.isComposing) return;
     const target = event.target;
-    if (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]')) return;
-    if (event.isComposing) return;
+    // Search and settings inputs keep their own keyboard behavior. The document
+    // editor handles typing/history, while Escape and F8 can leave its draft.
+    if (target instanceof Element && target.closest('input, textarea, select')) return;
+    if (editorStatus.editing && event.key === 'Escape') {
+      event.preventDefault();
+      editor.current?.stopEditing();
+      return;
+    }
+    if (editorStatus.editing && event.key === 'F8') {
+      event.preventDefault();
+      toggleParking();
+      return;
+    }
+    if (target instanceof Element && target.closest('[contenteditable="true"]')) return;
 
     const readingDirection = getReadingDirection(event, settings);
-    if (activeTab === 'reader' && readingDirection !== null) {
+    if (!editorStatus.editing && activeTab === 'reader' && readingDirection !== null) {
       // A configured Space key must still activate focused buttons normally.
       if (event.key === ' ' && target instanceof Element && target.closest('button, a[href], [role="button"]')) return;
       event.preventDefault();
@@ -314,7 +374,13 @@ export default function App() {
     }
 
     const command = event.metaKey || event.ctrlKey;
-    if (command && event.key.toLowerCase() === 'o') {
+    if (command && !event.altKey && event.key.toLowerCase() === 'z') {
+      event.preventDefault();
+      if (event.shiftKey) editor.current?.redo(); else editor.current?.undo();
+    } else if (command && !event.altKey && event.key.toLowerCase() === 'y') {
+      event.preventDefault();
+      editor.current?.redo();
+    } else if (command && event.key.toLowerCase() === 'o') {
       event.preventDefault();
       if (event.shiftKey) openQuick(); else openImport();
     } else if (command && event.key.toLowerCase() === 'f') {
@@ -401,8 +467,8 @@ export default function App() {
     try { await saveBook(updated); setBooks(previous => previous.map(existing => existing.id === item.id ? updated : existing)); }
     catch { notify('显示名称保存失败'); }
   };
-  const onPosition = useCallback((nextLine: number, offset: number | null) => {
-    positionIndicator.current?.update(nextLine);
+  const onPosition = useCallback((nextLine: number, offset: number | null, column = 1) => {
+    positionIndicator.current?.update(nextLine, column);
     if (offset !== null && readyBook.current === book.id) {
       // A final string's closing quote can map to its exclusive source end.
       // Keep the bookmark inside this section so reopening cannot enter the next.
@@ -487,19 +553,27 @@ export default function App() {
     {windowWidth <= 680 && sidebarVisible && <button className="sidebar-dismiss" aria-label="收起资源管理器" onClick={() => setMobileSidebarOpen(false)} />}
     <main className="editor-column" style={{ '--editor-font-size': settings.fontSize + 'px' } as CSSProperties}>
       <div className="file-tabs" role="tablist" aria-label="打开的文件">
-        <button className={'file-tab' + (activeTab === 'reader' ? ' active' : '')} role="tab" aria-selected={activeTab === 'reader'} onClick={() => openAuxiliary('reader')}><FormatIcon format={settings.displayFormat} /><span className="tab-label">{readerFileName}</span><span className="tab-dot" /></button>
-        <button className={'file-tab' + (activeTab === 'schema' ? ' active' : '')} role="tab" aria-selected={activeTab === 'schema'} onClick={() => openAuxiliary('schema')}><Braces size={15} className="yellow" /><span>schema.json</span></button>
-        <button className={'file-tab' + (activeTab === 'settings' ? ' active' : '')} role="tab" aria-selected={activeTab === 'settings'} onClick={() => openAuxiliary('settings')}><Braces size={15} className="yellow" /><span>settings.json</span></button>
+        <button className={'file-tab' + (activeTab === 'reader' ? ' active' : '')} role="tab" aria-selected={activeTab === 'reader'} onClick={() => openAuxiliary('reader')}><FormatIcon format={settings.displayFormat} /><span className="tab-label">{readerFileName}</span>{activeTab === 'reader' && editorStatus.modified && <span className="tab-dot" title="草稿已修改" />}</button>
+        <button className={'file-tab' + (activeTab === 'schema' ? ' active' : '')} role="tab" aria-selected={activeTab === 'schema'} onClick={() => openAuxiliary('schema')}><Braces size={15} className="yellow" /><span>schema.json</span>{activeTab === 'schema' && editorStatus.modified && <span className="tab-dot" title="草稿已修改" />}</button>
+        <button className={'file-tab' + (activeTab === 'settings' ? ' active' : '')} role="tab" aria-selected={activeTab === 'settings'} onClick={() => openAuxiliary('settings')}><Braces size={15} className="yellow" /><span>settings.json</span>{activeTab === 'settings' && editorStatus.modified && <span className="tab-dot" title="草稿已修改" />}</button>
         <div className="spacer" /><button className="icon-button tabs-action" aria-label="切换输出面板" title="切换输出面板" onClick={() => changeSettings({ showOutput: !settings.showOutput })}><PanelBottom size={16} /></button>
       </div>
       <div className="breadcrumbs">
         <div className="breadcrumb-path"><span>{activeTab === 'reader' ? readerFolder : 'config'}</span><ChevronRight size={13} />{activeTab === 'reader' ? <FormatIcon format={settings.displayFormat} /> : <Braces size={13} className="yellow" />}<span className="breadcrumb-file">{activeTab === 'reader' ? readerFileName : activeTab + '.json'}</span>{activeTab === 'reader' && <><ChevronRight size={13} /><span className="breadcrumb-symbol">{currentSection ? 'section_' + String(sections.indexOf(currentSection) + 1).padStart(3, '0') : 'document'}</span></>}</div>
         <span className="spacer" />
         <FormatSelect compact value={settings.displayFormat} onChange={displayFormat => changeSettings({ displayFormat })} />
-        <span className="breadcrumb-readonly">只读</span>
       </div>
-      {activeTab === 'reader' && <FormatContextBar format={settings.displayFormat} />}
-      <JsonEditor ref={editor} model={model} fontSize={settings.fontSize} target={navigation} onPosition={onPosition} onBoundary={onBoundary} onReadingWindow={onReadingWindow} />
+      <div className="editor-actions" role="group" aria-label="文档编辑操作">
+        <span className="editor-mode-hint">{editorStatus.editing ? '编辑草稿 · Esc 返回阅读' : '双击正文可编辑'}</span>
+        {editorStatus.modified && <span className="editor-modified" title="本次页面中的草稿已修改，原书不变">已修改</span>}
+        <span className="spacer" />
+        <button className="icon-button" aria-label="撤销" title={'撤销 (' + mod + ' Z)'} disabled={!editorStatus.canUndo} onClick={() => editor.current?.undo()}><Undo2 size={15} /></button>
+        <button className="icon-button" aria-label="重做" title={'重做 (' + mod + ' ⇧ Z)'} disabled={!editorStatus.canRedo} onClick={() => editor.current?.redo()}><Redo2 size={15} /></button>
+        <button className="editor-action-button" title="将当前草稿恢复为原始展示内容；此操作可以撤销" disabled={!editorStatus.modified} onClick={() => editor.current?.restoreOriginal()}><RotateCcw size={14} /><span>恢复原文</span></button>
+        <button className={'editor-action-button editor-mode-button' + (editorStatus.editing ? ' active' : '')} title={editorStatus.editing ? '保留草稿并返回阅读 (Esc)' : '编辑当前展示文档的临时草稿'} onClick={() => editorStatus.editing ? editor.current?.stopEditing() : editor.current?.startEditing()}><Pencil size={14} /><span>{editorStatus.editing ? '返回阅读' : '编辑'}</span></button>
+      </div>
+      {activeTab === 'reader' && !editorStatus.editing && <FormatContextBar format={settings.displayFormat} />}
+      <JsonEditor ref={editor} model={model} documentKey={documentKey} onEditorStatus={setEditorStatus} fontSize={settings.fontSize} colorTheme={settings.colorTheme} target={navigation} onPosition={onPosition} onBoundary={onBoundary} onReadingWindow={onReadingWindow} onReadingEnd={onReadingEnd} />
       {settings.showOutput && <section className="bottom-panel">
         <div className="panel-tabs"><button className={'panel-tab' + (panelTab === 'problems' ? ' active' : '')} onClick={() => setPanelTab('problems')}>问题{problems.length > 0 && <span className="problem-count">{problems.length}</span>}</button><button className={'panel-tab' + (panelTab === 'output' ? ' active' : '')} onClick={() => setPanelTab('output')}>输出</button><span className="spacer" /><span className="panel-source">Workbench</span><button className="icon-button" aria-label="清空输出" title="清空输出" onClick={() => setLogs([])}><Trash2 size={13} /></button><button className="icon-button" aria-label="关闭输出面板" onClick={() => changeSettings({ showOutput: false })}><X size={15} /></button></div>
         <div className="panel-body" role="log">{(panelTab === 'output' ? logs.slice(-4) : problems).map((entry, index) => <div className="log-line" key={index}><span className="log-time">{entry.time}</span><span className={'log-level' + (entry.warning ? ' log-warning' : '')}>{entry.warning ? '[warn]' : '[info]'}</span><span>{entry.message}</span></div>)}{panelTab === 'problems' && !problems.length && <div className="log-line muted">未检测到问题。</div>}</div>
@@ -507,7 +581,7 @@ export default function App() {
     </main>
     <footer className="statusbar">
       <div className="status-group"><span className="status-local"><Braces size={13} /></span><span className="status-item">本地工作区</span><span className="status-item"><Check size={12} />就绪</span></div>
-      <div className="status-group"><button className="status-item status-parking" title={parked ? '返回原定位 (F8)' : '定位到纯工作区域 (F8)'} aria-label={parked ? '返回阅读位置' : '定位纯工作区域'} onClick={toggleParking}><ShieldCheck size={13} /></button><PositionIndicator ref={positionIndicator} onLocate={openQuick} /><button className="status-item" onClick={() => setModal('settings')}>空格: 2</button><span className="status-item">UTF-8</span><span className="status-item">LF</span><span className="status-item status-language">{activeTab === 'reader' ? displayFormat.language : 'JSON'}</span><span className="status-item">只读</span></div>
+      <div className="status-group"><button className="status-item status-parking" title={parked ? '返回原定位 (F8)' : '定位到纯工作区域 (F8)'} aria-label={parked ? '返回阅读位置' : '定位纯工作区域'} onClick={toggleParking}><ShieldCheck size={13} /></button><PositionIndicator ref={positionIndicator} onLocate={openQuick} /><button className="status-item" onClick={() => setModal('settings')}>空格: 2</button><span className="status-item">UTF-8</span><span className="status-item">LF</span><span className="status-item status-language">{activeTab === 'reader' ? displayFormat.language : 'JSON'}</span><span className="status-item">{editorStatus.editing ? '编辑' : '阅读'}</span></div>
     </footer>
 
     {modal === 'import' && <Modal title="导入本地文件" onClose={() => { if (!busy) setModal(null); }} footer={<><span className="muted import-footer-note"><ShieldCheck size={14} /> 文件仅在当前浏览器处理</span><span className="spacer" /><button className="button subtle" onClick={() => setModal(null)} disabled={busy}>完成</button></>}>
@@ -544,6 +618,7 @@ export default function App() {
     {modal === 'settings' && (
       <Modal
         title="工作区设置"
+        className="settings-modal"
         onClose={() => setModal(null)}
         footer={<>
           <span className="muted">设置自动保存在此浏览器</span>
@@ -555,6 +630,7 @@ export default function App() {
           settings={settings}
           onChange={changeSettings}
           onShortcutChange={update => setSettings(previous => ({ ...previous, ...update }))}
+          onColorThemeChange={colorTheme => setSettings(previous => ({ ...previous, colorTheme }))}
           notify={notify}
           onHelp={() => setModal('help')}
         />
@@ -563,6 +639,7 @@ export default function App() {
 
     {modal === 'help' && <Modal title="工作区使用说明" onClose={() => setModal(null)}>
       <div className="modal-content"><p className="modal-description">导入本地文本后，可在编辑区右上角切换 JSON、Markdown、日志、Python、SQL、YAML、XML、HTML、数据集、Notebook、测试报告和接口调试视图。各格式共用原文片段与穿插节奏，全文不作改写；切换格式会保留章节和阅读位置。</p>
+        <p className="modal-description">双击正文或点「编辑」即可输入、删除、粘贴。编辑时显示真实源码，Z / E 正常输入字母；按 Esc 返回原文阅读，再点「编辑」可继续草稿。工具栏支持撤销、重做和「恢复原文」，恢复也可撤销。草稿仅保留在本次页面中，不修改导入的书籍；刷新后清除。</p>
         <div className="shortcuts-grid help-shortcuts">
           {READING_SHORTCUTS.map(shortcut => (
             <Fragment key={shortcut.key}>
@@ -573,12 +650,14 @@ export default function App() {
           <span>导入文件</span><span className="kbd">{mod} O</span>
           <span>搜索章节 / 转到符号</span><span className="kbd">{mod} ⇧ O</span>
           <span>查找当前文档中的文本</span><span className="kbd">{mod} F</span>
-          <span>纯工作区域 / 返回原位置</span><span className="kbd">F8 / Esc</span>
+          <span>退出编辑，返回阅读</span><span className="kbd">Esc</span>
+          <span>撤销 / 重做编辑</span><span className="kbd">{mod} Z / {mod} ⇧ Z</span>
+          <span>纯工作区域 / 返回原位置</span><span className="kbd">F8</span>
           <span>章内下一个原文片段</span><span className="kbd">Alt ↓</span>
           <span>章内上一个原文片段</span><span className="kbd">Alt ↑</span>
           <span>切换侧栏</span><span className="kbd">{mod} B</span>
         </div>
-        <div className="info-message"><Info size={16} /><span>每个章节独立显示，滚到章首或章尾都不会切章，请通过大纲或章节搜索主动切换。长章节会在本章内随滚动加载；无目录的文件保持连续浏览。正文、进度和显示名称保存在此浏览器中，清除网站数据会移除这些本地副本。浏览器占用某些快捷键时，可使用界面按钮。</span></div>
+        <div className="info-message"><Info size={16} /><span>每个章节独立显示，鼠标滚动不会切章。使用向下跳转键到达章末后会先提示，再按一次进入下一章；也可通过大纲或章节搜索切换。长章节会在本章内随滚动加载；无目录的文件保持连续浏览。正文、进度和显示名称保存在此浏览器中，清除网站数据会移除这些本地副本。浏览器占用某些快捷键时，可使用界面按钮。</span></div>
       </div>
     </Modal>}
     {dragging && <div className="drop-overlay"><Upload size={42} /><h2>松开以导入本地文件</h2><p>TXT · EPUB · PDF</p></div>}

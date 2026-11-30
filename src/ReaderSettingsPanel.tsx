@@ -1,13 +1,18 @@
 import { CircleHelp } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { FormatSelect } from './DisplayFormatControls';
+import { ReadingRhythmPreview } from './ReadingRhythmPreview';
 import { getDisplayFormat } from './lib/display-formats';
+import { COLOR_THEMES, normalizeColorTheme } from './lib/color-theme';
 import { READING_SHORTCUTS, readingKeyFromEvent, readingKeyLabel } from './lib/reading-shortcut';
+import { BODY_LENGTH_RANGE, DEFAULT_BODY_LENGTH, DEFAULT_WORK_INTERVAL, WORK_INTERVAL_RANGE, normalizeBodyLength, normalizeWorkInterval } from './lib/reading-rhythm';
 import type { ReaderSettings } from './types';
 
 interface Props {
   settings: ReaderSettings;
   onChange: (update: Partial<ReaderSettings>) => void;
   onShortcutChange: (update: Partial<Pick<ReaderSettings, 'readingKey' | 'previousReadingKey'>>) => void;
+  onColorThemeChange: (theme: ReaderSettings['colorTheme']) => void;
   notify: (message: string) => void;
   onHelp: () => void;
 }
@@ -18,9 +23,137 @@ const workspaceOptions = [
   { key: 'showOutput', label: '显示输出面板', hint: '本地解析与存储信息' },
 ] as const;
 
-export function ReaderSettingsPanel({ settings, onChange, onShortcutChange, notify, onHelp }: Props) {
+type Rhythm = Pick<ReaderSettings, 'bodyLength' | 'workInterval'>;
+
+function RhythmControl({ id, label, hint, unit, value, preview, range, normalize, onPreview, onCommit }: {
+  id: keyof Rhythm;
+  label: string;
+  hint: string;
+  unit: string;
+  value: number;
+  preview: number;
+  range: { min: number; max: number; step: number };
+  normalize: (value: unknown) => number;
+  onPreview: (value: number) => void;
+  onCommit: () => void;
+}) {
+  const [input, setInput] = useState(String(value));
+  useEffect(() => setInput(String(value)), [value]);
+  const parse = (raw: string) => raw.trim() && Number.isFinite(Number(raw)) ? normalize(Number(raw)) : value;
+  const commit = (raw: string) => {
+    const next = parse(raw);
+    setInput(String(next));
+    onPreview(next);
+    onCommit();
+  };
+  return <div className="rhythm-control">
+    <div className="rhythm-control-heading">
+      <label htmlFor={id + '-range'}>{label}</label>
+      <span className="rhythm-number-setting">
+        <span>约</span>
+        <input
+          className="text-input rhythm-number"
+          type="number"
+          inputMode="numeric"
+          aria-label={label + '数值'}
+          aria-describedby={id + '-hint'}
+          {...range}
+          value={input}
+          onChange={event => { setInput(event.target.value); onPreview(parse(event.target.value)); }}
+          onBlur={event => commit(event.target.value)}
+          onKeyDown={event => {
+            if (event.key === 'Enter') { event.preventDefault(); commit(event.currentTarget.value); event.currentTarget.blur(); }
+          }}
+        />
+        <span>{unit}</span>
+      </span>
+    </div>
+    <input
+      id={id + '-range'}
+      className="range-input"
+      type="range"
+      aria-label={label}
+      aria-describedby={id + '-hint'}
+      {...range}
+      value={preview}
+      onChange={event => { setInput(event.target.value); onPreview(Number(event.target.value)); }}
+      onPointerUp={event => commit(event.currentTarget.value)}
+      onPointerCancel={event => commit(event.currentTarget.value)}
+      onKeyUp={event => {
+        if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) commit(event.currentTarget.value);
+      }}
+      onBlur={event => commit(event.currentTarget.value)}
+    />
+    <div className="rhythm-range-labels"><span>{range.min} {unit}</span><span>{range.max} {unit}</span></div>
+    <p id={id + '-hint'} className="field-hint">{hint}</p>
+  </div>;
+}
+
+function ReadingRhythmSettings({ settings, onChange }: Pick<Props, 'settings' | 'onChange'>) {
+  const [draft, setDraft] = useState<Rhythm>({ bodyLength: settings.bodyLength, workInterval: settings.workInterval });
+  const draftRef = useRef(draft);
+  const latest = useRef({ settings, onChange });
+  latest.current = { settings, onChange };
+  useEffect(() => {
+    const next = { bodyLength: settings.bodyLength, workInterval: settings.workInterval };
+    draftRef.current = next;
+    setDraft(next);
+  }, [settings.bodyLength, settings.workInterval]);
+  const updateDraft = (update: Partial<Rhythm>) => {
+    const next = { ...draftRef.current, ...update };
+    draftRef.current = next;
+    setDraft(next);
+  };
+  const commit = () => {
+    const { settings: saved, onChange: save } = latest.current;
+    const next = draftRef.current;
+    if (next.bodyLength !== saved.bodyLength || next.workInterval !== saved.workInterval) save(next);
+  };
+  // Escape can unmount a focused number input without firing blur. Commit both
+  // values together so the reader rechunks and restores its source anchor once.
+  useEffect(() => () => {
+    const { settings: saved, onChange: save } = latest.current;
+    const next = draftRef.current;
+    if (next.bodyLength !== saved.bodyLength || next.workInterval !== saved.workInterval) save(next);
+  }, []);
+  return <div className="settings-section rhythm-settings">
+    <h3>正文与穿插</h3>
+    <div className="rhythm-grid">
+      <div className="rhythm-controls">
+        <RhythmControl id="bodyLength" label="每段正文" unit="字" hint="优先按句子断开，长短自然浮动；只分段，不改写原文。" value={settings.bodyLength} preview={draft.bodyLength} range={BODY_LENGTH_RANGE} normalize={normalizeBodyLength} onPreview={bodyLength => updateDraft({ bodyLength })} onCommit={commit} />
+        <RhythmControl id="workInterval" label="工作内容间隔" unit="行" hint="相邻正文之间的工作代码行数，保留疏密变化和较长的纯工作区域。" value={settings.workInterval} preview={draft.workInterval} range={WORK_INTERVAL_RANGE} normalize={normalizeWorkInterval} onPreview={workInterval => updateDraft({ workInterval })} onCommit={commit} />
+        <p className="field-hint rhythm-apply-hint">拖动时实时预览，松开后应用并保存。原文换行、屏幕自动换行不计入工作行数。</p>
+        <button className="button subtle" disabled={draft.bodyLength === DEFAULT_BODY_LENGTH && draft.workInterval === DEFAULT_WORK_INTERVAL} onClick={() => {
+          updateDraft({ bodyLength: DEFAULT_BODY_LENGTH, workInterval: DEFAULT_WORK_INTERVAL });
+          commit();
+        }}>恢复正文长度与间隔默认值</button>
+      </div>
+      <ReadingRhythmPreview settings={{ ...settings, ...draft }} />
+    </div>
+  </div>;
+}
+
+export function ReaderSettingsPanel({ settings, onChange, onShortcutChange, onColorThemeChange, notify, onHelp }: Props) {
   return (
     <div className="modal-content">
+      <div className="settings-section">
+        <h3>外观</h3>
+        <label className="settings-row">
+          <span><strong>颜色主题</strong><small>选择与 Cursor 相同的主题，应用于全部显示格式。</small></span>
+          <select
+            className="select-input"
+            aria-label="颜色主题"
+            value={settings.colorTheme}
+            onChange={event => onColorThemeChange(normalizeColorTheme(event.target.value))}
+          >
+            {COLOR_THEMES.map(theme => <option key={theme.id} value={theme.id}>{theme.label}</option>)}
+          </select>
+        </label>
+        <pre className="theme-preview" aria-label="当前主题配色预览"><span className="theme-preview-comment">{'// workspace configuration'}</span>{'\n{ '}
+          <span className="theme-preview-property">{'"status"'}</span>{': '}<span className="theme-preview-string">{'"ready"'}</span>{',\n  '}
+          <span className="theme-preview-property">{'"timeout"'}</span>{': '}<span className="theme-preview-number">30</span>{' }'}
+        </pre>
+      </div>
       <div className="settings-section">
         <h3>编辑器</h3>
         <div className="settings-row">
@@ -41,19 +174,6 @@ export function ReaderSettingsPanel({ settings, onChange, onShortcutChange, noti
             />
             <span>{settings.fontSize}px</span>
           </span>
-        </label>
-        <label className="settings-row">
-          <span><strong>阅读节奏</strong><small>各格式共用短正文片段和工作内容间隔</small></span>
-          <select
-            className="select-input"
-            aria-label="阅读节奏"
-            value={settings.density}
-            onChange={event => onChange({ density: event.target.value as ReaderSettings['density'] })}
-          >
-            <option value="comfortable">阅读优先</option>
-            <option value="sparse">均衡穿插</option>
-            <option value="extra-sparse">工作内容较多</option>
-          </select>
         </label>
         {READING_SHORTCUTS.map(shortcut => (
           <div className="settings-row" key={shortcut.key}>
@@ -99,6 +219,7 @@ export function ReaderSettingsPanel({ settings, onChange, onShortcutChange, noti
           </div>
         ))}
       </div>
+      <ReadingRhythmSettings settings={settings} onChange={onChange} />
       <div className="settings-section">
         <h3>工作区</h3>
         {workspaceOptions.map(option => (

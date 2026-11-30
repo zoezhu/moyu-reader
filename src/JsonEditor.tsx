@@ -1,15 +1,15 @@
-import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef } from 'react';
-import { Compartment, EditorState } from '@codemirror/state';
+import { forwardRef, useImperativeHandle, useLayoutEffect, useRef } from 'react';
+import { Compartment, EditorState, Prec } from '@codemirror/state';
 import { EditorView, drawSelection, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from '@codemirror/view';
 import { bracketMatching, foldEffect, foldedRanges, foldGutter, unfoldAll } from '@codemirror/language';
-import { defaultKeymap } from '@codemirror/commands';
+import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory, redo, redoDepth, undo, undoDepth } from '@codemirror/commands';
 import { closeSearchPanel, openSearchPanel, search, searchKeymap } from '@codemirror/search';
 import { editorTheme } from './editor-theme';
 import { sourceOffsetToEncodedOffset } from './lib/text-position';
 import { editorLanguage, formatPresentation } from './lib/editor-language';
 import { readingWhitespace } from './lib/reading-whitespace';
 import { readingCharacters, type ReadingCharacter } from './lib/reading-characters';
-import type { DocumentModel, ReadingDirection, ReadingSlot } from './types';
+import type { ColorTheme, DocumentModel, ReadingDirection, ReadingSlot } from './types';
 
 export interface EditorAnchor { chunkIndex: number; delta: number }
 export interface NavigationTarget {
@@ -31,14 +31,31 @@ export interface JsonEditorHandle {
   anchor: () => EditorAnchor | null;
   moveReading: (direction: ReadingDirection) => ReadingMoveResult;
   cancelReadingSteps: () => void;
+  startEditing: () => void;
+  stopEditing: () => void;
+  undo: () => void;
+  redo: () => void;
+  restoreOriginal: () => void;
 }
+export interface EditorStatus { editing: boolean; modified: boolean; canUndo: boolean; canRedo: boolean }
 interface Props {
+  documentKey: string;
   model: DocumentModel;
   fontSize: number;
+  colorTheme: ColorTheme;
   target: NavigationTarget;
-  onPosition: (line: number, sourceOffset: number | null) => void;
+  onPosition: (line: number, sourceOffset: number | null, column?: number) => void;
   onBoundary: (direction: ReadingDirection) => void;
   onReadingWindow: (chunkIndex: number, direction: ReadingDirection) => void;
+  /** Returns true when a confirmed boundary press opens the next chapter. */
+  onReadingEnd: (direction: ReadingDirection, confirmed: boolean) => boolean;
+  onEditorStatus: (status: EditorStatus) => void;
+}
+
+interface Draft {
+  original: string;
+  state: EditorState;
+  scrollTop: number;
 }
 
 type ReadingMoveResult = 'moved' | 'end' | 'busy';
@@ -65,8 +82,6 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
   const view = useRef<EditorView | null>(null);
   const current = useRef(props);
   const compartment = useRef(new Compartment());
-  const readingPresentation = useRef(new Compartment());
-  const language = useRef(new Compartment());
   const suppressUntil = useRef(0);
   const parked = useRef(false);
   const parkingReturn = useRef<{
@@ -90,8 +105,41 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
   const parkingMeasureKey = useRef({});
   const gutterMeasureKey = useRef({});
   const readingAlignment = useRef<{ model: DocumentModel; position: number; scrollTop: number } | null>(null);
+  const chapterEndPrompt = useRef<{ model: DocumentModel; scrollTop: number } | null>(null);
   const characterCache = useRef<{ model: DocumentModel; slots: Map<ReadingSlot, ReadingCharacter[]> } | null>(null);
+  const editing = useRef(false);
+  const documentKey = useRef(props.documentKey);
+  // Drafts belong to this open workspace only. Imported book text and its
+  // character offsets never change when the generated document is edited.
+  const drafts = useRef(new Map<string, Draft>());
+  const readingReturn = useRef<{ state: EditorState; position: number; delta: number; alignedPosition?: number } | null>(null);
+  const lastStatus = useRef<EditorStatus | null>(null);
   current.current = props;
+
+  const reportEditorStatus = () => {
+    const editor = view.current;
+    const saved = drafts.current.get(documentKey.current);
+    const draft = editing.current ? editor?.state : saved && saved.original === latestModel.current?.text ? saved.state : undefined;
+    const status: EditorStatus = {
+      editing: editing.current,
+      modified: !!draft && draft.doc.toString() !== latestModel.current?.text,
+      canUndo: !!draft && undoDepth(draft) > 0,
+      canRedo: !!draft && redoDepth(draft) > 0,
+    };
+    const previous = lastStatus.current;
+    if (previous && Object.keys(status).every(key => status[key as keyof EditorStatus] === previous[key as keyof EditorStatus])) return;
+    lastStatus.current = status;
+    current.current.onEditorStatus(status);
+  };
+
+  const saveDraft = () => {
+    const editor = view.current;
+    if (editor && editing.current && latestModel.current) drafts.current.set(documentKey.current, {
+      original: latestModel.current.text,
+      state: editor.state,
+      scrollTop: editor.scrollDOM.scrollTop,
+    });
+  };
 
   const charactersIn = (model: DocumentModel, slot: ReadingSlot) => {
     if (characterCache.current?.model !== model) characterCache.current = { model, slots: new Map() };
@@ -141,6 +189,7 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
   };
 
   const beginMovement = () => {
+    chapterEndPrompt.current = null;
     readingAlignment.current = null;
     movement.current++;
     cancelAnimationFrame(navigationFrame.current);
@@ -158,6 +207,17 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
       frame.current = 0;
       report();
     });
+  };
+
+  const handleScroll = () => {
+    const prompt = chapterEndPrompt.current;
+    if (prompt && view.current && Math.abs(view.current.scrollDOM.scrollTop - prompt.scrollTop) > 1) chapterEndPrompt.current = null;
+    scheduleReport();
+  };
+
+  const cancelReadingSteps = () => {
+    chapterEndPrompt.current = null;
+    clearReadingQueue();
   };
 
   const scheduleQueuedReading = () => {
@@ -183,6 +243,7 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
   });
 
   const getAnchor = (): EditorAnchor | null => {
+    if (editing.current) return null;
     const editor = view.current;
     const model = latestModel.current;
     if (!editor || !model?.slots.length || model !== current.current.model) return null;
@@ -249,6 +310,9 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
   };
 
   const report = () => {
+    // A draft can have arbitrary syntax, deleted chapters, or no text at all.
+    // It must never load a reading window or update the original book bookmark.
+    if (editing.current) return;
     const editor = view.current;
     if (!editor || latestModel.current !== current.current.model) return;
     const { model, onPosition, onBoundary } = current.current;
@@ -379,11 +443,29 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
     align(0);
   };
 
+  const finishReadingBoundary = (editor: EditorView, model: DocumentModel, direction: ReadingDirection): ReadingMoveResult => {
+    const prompt = chapterEndPrompt.current;
+    const confirmed = direction > 0 && prompt?.model === model
+      && Math.abs(editor.scrollDOM.scrollTop - prompt.scrollTop) <= 1;
+    chapterEndPrompt.current = direction > 0 ? { model, scrollTop: editor.scrollDOM.scrollTop } : null;
+    if (direction > 0 && !confirmed) {
+      // Only a new press after the notice may confirm. Keep queued upward
+      // navigation, but don't let an earlier burst of Z presses cross chapters.
+      queuedReadingSteps.current = queuedReadingSteps.current.filter(step => step < 0);
+    }
+    if (current.current.onReadingEnd(direction, confirmed)) {
+      cancelReadingSteps();
+      navigationPending.current = true;
+      return 'moved';
+    }
+    return 'end';
+  };
+
   const advanceReading = (direction: ReadingDirection): ReadingMoveResult => {
     const editor = view.current;
     const model = latestModel.current;
     if (!editor || !model || model !== current.current.model || parked.current || navigationPending.current) return 'busy';
-    if (!model.slots.length) return 'end';
+    if (!model.slots.length) return finishReadingBoundary(editor, model, direction);
     // Reading navigation reveals folded content instead of silently skipping it.
     if (foldedRanges(editor.state).size) { readingAlignment.current = null; unfoldAll(editor); }
     const screenTop = editor.scrollDOM.getBoundingClientRect().top + editor.scrollDOM.clientTop * editor.scaleY;
@@ -424,10 +506,12 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
       current.current.onReadingWindow(nextWindowIndex, direction);
       return 'moved';
     }
-    return 'end';
+    return finishReadingBoundary(editor, model, direction);
   };
 
   const moveReading = (direction: ReadingDirection): ReadingMoveResult => {
+    if (direction < 0) chapterEndPrompt.current = null;
+    if (editing.current) stopEditing();
     if (!view.current || !latestModel.current || latestModel.current !== current.current.model || parked.current) return 'busy';
     if (navigationPending.current || queuedReadingSteps.current.length || readingQueueFrame.current) {
       // Keep every distinct press while the previous value is being measured.
@@ -439,33 +523,120 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
     return advanceReading(direction);
   };
 
+  const createState = (model: DocumentModel, editable: boolean) => EditorState.create({
+    doc: model.text,
+    extensions: [
+      lineNumbers(), highlightActiveLineGutter(), foldGutter(), drawSelection(), highlightActiveLine(),
+      bracketMatching(), editorLanguage(model.format),
+      EditorState.readOnly.of(!editable), EditorView.editable.of(editable), EditorView.lineWrapping,
+      EditorView.editorAttributes.of({ class: editable ? 'cm-editing' : 'cm-reading' }),
+      // Splitting on LF alone keeps CRLF source offsets identical to the model.
+      EditorState.lineSeparator.of('\n'),
+      search({ top: true }),
+      ...(editable ? [history()] : []),
+      keymap.of([...(editable ? [...historyKeymap, indentWithTab] : []), ...searchKeymap, ...defaultKeymap]),
+      compartment.current.of(editorTheme(current.current.fontSize, current.current.colorTheme)),
+      // Editable source must expose real escapes and CSV delimiters. Reading
+      // decorations keep their offsets in the separate, untouched state.
+      ...(editable ? [] : [readingWhitespace(model), formatPresentation(model)]),
+      Prec.high(EditorView.domEventHandlers({
+        dblclick: event => {
+          if (editing.current || event.button !== 0 || !(event.target instanceof Element)
+            || !event.target.closest('.cm-content') || event.target.closest('.cm-foldPlaceholder')) return false;
+          startEditing();
+          return true;
+        },
+        keydown: (event, editor) => {
+          if (!editing.current || event.key !== 'Escape' || event.isComposing) return false;
+          event.preventDefault();
+          event.stopPropagation();
+          if (!closeSearchPanel(editor)) stopEditing();
+          return true;
+        },
+      })),
+      EditorView.updateListener.of(update => {
+        if (editing.current) {
+          if (update.docChanged) { saveDraft(); reportEditorStatus(); }
+          if (update.docChanged || update.selectionSet) {
+            const head = update.state.selection.main.head;
+            const line = update.state.doc.lineAt(head);
+            current.current.onPosition(line.number, null, head - line.from + 1);
+          }
+          return;
+        }
+        // Header alignment depends on geometry, never ordinary scrolling.
+        if (update.geometryChanged) syncDatasetGutter(update.view);
+        if (update.viewportChanged || update.geometryChanged || update.selectionSet) scheduleReport();
+      }),
+    ],
+  });
+
+  const startEditing = (focus = true) => {
+    const editor = view.current;
+    const model = latestModel.current;
+    if (!editor || !model || model !== current.current.model) return;
+    if (editing.current) { if (focus) editor.focus(); return; }
+    clearReadingQueue();
+    const alignment = readingAlignment.current;
+    const alignedPosition = alignment?.model === model && Math.abs(alignment.scrollTop - editor.scrollDOM.scrollTop) <= 1
+      ? alignment.position : undefined;
+    beginMovement();
+    navigationPending.current = false;
+    const { top } = viewport(editor);
+    const block = editor.lineBlockAtHeight(Math.max(0, top));
+    readingReturn.current = { state: editor.state, position: block.from, delta: block.top - top, alignedPosition };
+    const previous = drafts.current.get(documentKey.current);
+    const saved = previous?.original === model.text ? previous : undefined;
+    const scrollTop = saved?.scrollTop ?? editor.scrollDOM.scrollTop;
+    const selection = editor.state.selection;
+    const coordinates = editor.coordsAtPos(selection.main.head);
+    const bounds = editor.scrollDOM.getBoundingClientRect();
+    const initialSelection = coordinates && coordinates.bottom > bounds.top && coordinates.top < bounds.bottom
+      ? selection : { anchor: block.from };
+    editing.current = true;
+    editor.setState(saved?.state ?? createState(model, true).update({ selection: initialSelection }).state);
+    editor.dispatch({ effects: compartment.current.reconfigure(editorTheme(current.current.fontSize, current.current.colorTheme)) });
+    editor.scrollDOM.scrollTop = scrollTop;
+    if (focus) editor.focus();
+    reportEditorStatus();
+  };
+
+  const stopEditing = () => {
+    const editor = view.current;
+    const previous = readingReturn.current;
+    if (!editor || !editing.current || !previous) return;
+    saveDraft();
+    editing.current = false;
+    readingReturn.current = null;
+    editor.setState(previous.state);
+    editor.dispatch({ effects: compartment.current.reconfigure(editorTheme(current.current.fontSize, current.current.colorTheme)) });
+    const token = beginMovement();
+    navigationPending.current = false;
+    if (parked.current) maintainParking();
+    else if (previous.alignedPosition !== undefined) scrollToAnchor(editor, previous.alignedPosition, token, {
+      alignment: 'glyph', rememberReadingAnchor: true, selection: previous.state.selection.main.head,
+    });
+    else scrollToAnchor(editor, previous.position, token, { delta: previous.delta, selection: previous.state.selection.main.head });
+    syncDatasetGutter(editor);
+    reportEditorStatus();
+  };
+
+  const editCommand = (command: typeof undo) => {
+    startEditing();
+    if (editing.current && view.current) { command(view.current); reportEditorStatus(); }
+  };
+
   useLayoutEffect(() => {
     if (!host.current) return;
     const editor = new EditorView({
       parent: host.current,
-      state: EditorState.create({
-        doc: current.current.model.text,
-        extensions: [
-          lineNumbers(), highlightActiveLineGutter(), foldGutter(), drawSelection(), highlightActiveLine(),
-          bracketMatching(), language.current.of(editorLanguage(current.current.model.format)),
-          EditorState.readOnly.of(true), EditorView.editable.of(false), EditorView.lineWrapping,
-          // Splitting on LF alone keeps CRLF source offsets identical to the model.
-          EditorState.lineSeparator.of('\n'),
-          search({ top: true }), keymap.of([...searchKeymap, ...defaultKeymap]),
-          compartment.current.of(editorTheme(current.current.fontSize)),
-          readingPresentation.current.of([readingWhitespace(current.current.model), formatPresentation(current.current.model)]),
-          EditorView.updateListener.of(update => {
-            // Header alignment depends on geometry, never ordinary scrolling.
-            if (update.geometryChanged) syncDatasetGutter(update.view);
-            if (update.viewportChanged || update.geometryChanged || update.selectionSet) scheduleReport();
-          }),
-        ],
-      }),
+      state: createState(current.current.model, false),
     });
     view.current = editor;
     latestModel.current = current.current.model;
+    reportEditorStatus();
     syncDatasetGutter(editor);
-    editor.scrollDOM.addEventListener('scroll', scheduleReport, { passive: true });
+    editor.scrollDOM.addEventListener('scroll', handleScroll, { passive: true });
     return () => {
       movement.current++;
       clearReadingQueue();
@@ -473,7 +644,7 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
       cancelAnimationFrame(navigationFrame.current);
       cancelAnimationFrame(afterMeasureFrame.current);
       window.clearTimeout(boundaryTimer.current);
-      editor.scrollDOM.removeEventListener('scroll', scheduleReport);
+      editor.scrollDOM.removeEventListener('scroll', handleScroll);
       editor.destroy();
       view.current = null;
     };
@@ -482,6 +653,7 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
   useLayoutEffect(() => {
     const editor = view.current;
     if (!editor) return;
+    if (editing.current) stopEditing();
     // Only an explicitly top-aligned continuation carries queued presses into
     // another response window. Other navigation starts a new reading position.
     if (!props.target.alignTop) clearReadingQueue();
@@ -490,18 +662,13 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
     parked.current = false;
     parkingReturn.current = null;
     parkingZone.current = null;
-    if (latestModel.current !== props.model) {
-      const changedFormat = (latestModel.current?.format ?? 'json') !== (props.model.format ?? 'json');
-      editor.dispatch({
-        changes: { from: 0, to: editor.state.doc.length, insert: props.model.text },
-        effects: [
-          readingPresentation.current.reconfigure([readingWhitespace(props.model), formatPresentation(props.model)]),
-          ...(changedFormat ? [language.current.reconfigure(editorLanguage(props.model.format))] : []),
-        ],
-      });
+    if (latestModel.current !== props.model || documentKey.current !== props.documentKey) {
+      editor.setState(createState(props.model, false));
       latestModel.current = props.model;
+      documentKey.current = props.documentKey;
       syncDatasetGutter(editor);
     }
+    reportEditorStatus();
     const direction = props.target.readingDirection ?? 1;
     const slots = direction > 0 ? props.model.slots : [...props.model.slots].reverse();
     const slot = props.target.alignTop
@@ -542,22 +709,39 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
     return () => {
       if (movement.current === token) beginMovement();
     };
-  }, [props.model, props.target.key]);
+  }, [props.model, props.target.key, props.documentKey]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const editor = view.current;
     if (editor) {
-      editor.dispatch({ effects: compartment.current.reconfigure(editorTheme(props.fontSize)) });
+      editor.dispatch({ effects: compartment.current.reconfigure(editorTheme(props.fontSize, props.colorTheme)) });
       syncDatasetGutter(editor);
     }
-  }, [props.fontSize]);
+  }, [props.fontSize, props.colorTheme]);
 
   useImperativeHandle(ref, () => ({
-    find: () => { clearReadingQueue(); if (view.current) openSearchPanel(view.current); },
+    find: () => { cancelReadingSteps(); if (view.current) openSearchPanel(view.current); },
     anchor: getAnchor,
     moveReading,
-    cancelReadingSteps: clearReadingQueue,
+    cancelReadingSteps,
+    startEditing,
+    stopEditing,
+    undo: () => editCommand(undo),
+    redo: () => editCommand(redo),
+    restoreOriginal: () => {
+      startEditing();
+      const editor = view.current;
+      const model = latestModel.current;
+      if (!editor || !editing.current || !model || editor.state.doc.toString() === model.text) return;
+      editor.dispatch({
+        changes: { from: 0, to: editor.state.doc.length, insert: model.text },
+        selection: { anchor: 0 },
+        annotations: isolateHistory.of('full'),
+        scrollIntoView: true,
+      });
+    },
     park: () => {
+      if (editing.current) stopEditing();
       clearReadingQueue();
       const editor = view.current;
       const model = latestModel.current;
@@ -587,6 +771,7 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
       return true;
     },
     resume: () => {
+      if (editing.current) stopEditing();
       clearReadingQueue();
       const editor = view.current;
       const previous = parkingReturn.current;

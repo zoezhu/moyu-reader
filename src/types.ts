@@ -1,5 +1,6 @@
 export type BookFormat = 'txt' | 'epub' | 'pdf';
 export type ReadingDirection = -1 | 1;
+export type ColorTheme = 'cursor-dark' | 'cursor-light';
 export type DisplayFormat = 'json' | 'markdown' | 'log' | 'python' | 'sql' | 'yaml' | 'xml' | 'html' | 'dataset' | 'notebook' | 'tests' | 'http';
 export type ReadingEncoding = 'json' | 'raw' | 'sql' | 'xml' | 'csv';
 
@@ -36,11 +37,13 @@ export interface ReadingProgress {
 }
 
 export interface ReaderSettings {
+  colorTheme: ColorTheme;
   displayFormat: DisplayFormat;
   fontSize: number;
   readingKey: string;
   previousReadingKey: string;
-  density: 'comfortable' | 'sparse' | 'extra-sparse';
+  bodyLength: number;
+  workInterval: number;
   showChapterTitles: boolean;
   showOutput: boolean;
   showSidebar: boolean;

@@ -1,6 +1,8 @@
 import type { Book, Chapter, ReadingProgress, ReaderSettings } from '../types';
 import { DEFAULT_READING_KEYS, normalizeReadingKeys } from './reading-shortcut';
 import { isDisplayFormat } from './display-formats';
+import { normalizeColorTheme } from './color-theme';
+import { DEFAULT_BODY_LENGTH, DEFAULT_WORK_INTERVAL, normalizeBodyLength, normalizeWorkInterval } from './reading-rhythm';
 
 const DB_NAME = 'json-workbench-local';
 let connection: Promise<IDBDatabase> | undefined;
@@ -106,10 +108,12 @@ export async function getProgress(bookId: string): Promise<ReadingProgress | und
 export const saveProgress = (progress: ReadingProgress) => write('progress', progress);
 
 export const defaultSettings: ReaderSettings = {
+  colorTheme: 'cursor-dark',
   fontSize: 16,
   displayFormat: 'json',
   ...DEFAULT_READING_KEYS,
-  density: 'comfortable',
+  bodyLength: DEFAULT_BODY_LENGTH,
+  workInterval: DEFAULT_WORK_INTERVAL,
   showChapterTitles: false,
   showOutput: true,
   showSidebar: true,
@@ -119,13 +123,16 @@ export function readSettings(): ReaderSettings {
   try {
     const saved = JSON.parse(localStorage.getItem('workbench-settings') ?? '{}');
     return {
+      colorTheme: normalizeColorTheme(saved.colorTheme),
       fontSize: typeof saved.fontSize === 'number' && Number.isFinite(saved.fontSize) ? Math.max(13, Math.min(22, saved.fontSize)) : 16,
       displayFormat: isDisplayFormat(saved.displayFormat) ? saved.displayFormat : 'json',
       ...normalizeReadingKeys(saved.readingKey, saved.previousReadingKey),
-      // Version 2 replaces uniform padding with varied reading blocks. Existing
-      // installations start with the new reading-first layout, keeping all
-      // unrelated preferences and stored books/positions.
-      density: saved.layoutVersion === 2 && ['comfortable', 'sparse', 'extra-sparse'].includes(saved.density) ? saved.density : 'comfortable',
+      bodyLength: normalizeBodyLength(saved.bodyLength),
+      // Map the old combined presets to an approximate work-line interval.
+      // Source offsets and all unrelated preferences remain unchanged.
+      workInterval: normalizeWorkInterval(saved.workInterval ?? (saved.layoutVersion === 2
+        ? saved.density === 'extra-sparse' ? 56 : saved.density === 'sparse' ? 32 : DEFAULT_WORK_INTERVAL
+        : DEFAULT_WORK_INTERVAL)),
       showChapterTitles: saved.showChapterTitles === true,
       showOutput: saved.showOutput !== false,
       showSidebar: saved.showSidebar !== false,
@@ -134,7 +141,7 @@ export function readSettings(): ReaderSettings {
 }
 
 export function writeSettings(settings: ReaderSettings): boolean {
-  try { localStorage.setItem('workbench-settings', JSON.stringify({ ...settings, layoutVersion: 2 })); return true; }
+  try { localStorage.setItem('workbench-settings', JSON.stringify({ ...settings, layoutVersion: 3 })); return true; }
   catch { return false; }
 }
 

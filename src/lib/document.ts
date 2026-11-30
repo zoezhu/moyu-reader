@@ -1,6 +1,7 @@
 import templateData from '../data/config-template.json';
-import type { Book, Chapter, DisplayFormat, DocumentModel, ParkingZone, ReaderSettings, ReadingSection, ReadingSlot, TextChunk } from '../types';
+import type { Book, Chapter, DisplayFormat, DocumentModel, ParkingZone, ReadingSection, ReadingSlot, TextChunk } from '../types';
 import { formatDocument } from './format-document';
+import { DEFAULT_BODY_LENGTH, normalizeBodyLength, normalizeWorkInterval, WORK_INTERVAL_RANGE } from './reading-rhythm';
 
 type JsonObject = Record<string, unknown>;
 interface Configuration extends JsonObject {
@@ -52,10 +53,13 @@ function orderedChapters(book: Book): Chapter[] {
 }
 
 /** Slice without deleting, normalising or rewriting even one source character. Offsets are UTF-16 offsets. */
-export function chunkBook(book: Book, targetSize?: number): TextChunk[] {
+export function chunkBook(book: Book, bodyLength = DEFAULT_BODY_LENGTH): TextChunk[] {
   const text = book.text;
   if (!text.length) return [];
-  const fixedTarget = targetSize === undefined ? undefined : integer(targetSize, 80, 16, 500);
+  const length = normalizeBodyLength(bodyLength);
+  const minimumTarget = Math.floor(length * 2 / 3);
+  const maximumTarget = Math.floor(length * 4 / 3);
+  const hardLimit = Math.ceil(length * 1.5);
   const seed = hashBook(book.id);
   const chapters = orderedChapters(book);
   const boundaries = [...new Set([0, ...chapters.map((chapter) => chapter.offset), text.length])].sort((a, b) => a - b);
@@ -67,9 +71,9 @@ export function chunkBook(book: Book, targetSize?: number): TextChunk[] {
     const regionEnd = boundaries[region + 1];
     while (start < regionEnd) {
       while (chapterCursor + 1 < chapters.length && chapters[chapterCursor + 1].offset <= start) chapterCursor++;
-      const target = fixedTarget ?? (80 + plannedValue(seed, chunks.length, 0x54e1729b) % 81);
-      const minimum = fixedTarget === undefined ? Math.max(80, Math.floor(target * 0.75)) : Math.max(8, Math.floor(target * 0.6));
-      const maximum = fixedTarget === undefined ? Math.min(180, Math.ceil(target * 1.2)) : Math.ceil(target * 1.4);
+      const target = minimumTarget + plannedValue(seed, chunks.length, 0x54e1729b) % (maximumTarget - minimumTarget + 1);
+      const minimum = Math.max(minimumTarget, Math.floor(target * 0.75));
+      const maximum = Math.min(hardLimit, Math.ceil(target * 1.2));
       let cursor = start;
       let count = 0;
       let targetEnd = start;
@@ -100,15 +104,14 @@ export function chunkBook(book: Book, targetSize?: number): TextChunk[] {
       if (cursor === regionEnd) {
         end = regionEnd;
       } else {
-        const candidate = fixedTarget === undefined && paragraphCandidate
-          ? paragraphCandidate : sentenceCandidate ?? wordCandidate;
+        const candidate = paragraphCandidate ?? sentenceCandidate ?? wordCandidate;
         end = candidate?.offset ?? targetEnd;
         // Keep separators with their paragraph where possible. Their code points
         // count towards the same hard limit, including long runs of blank lines.
         // Reuse the scan's code-point count instead of allocating another array
         // for every source character in every reading block.
-        let length = fixedTarget === undefined ? (candidate?.count ?? target) : 0;
-        while (end < regionEnd && (fixedTarget !== undefined || length < 180)) {
+        let length = candidate?.count ?? target;
+        while (end < regionEnd && length < hardLimit) {
           const character = String.fromCodePoint(text.codePointAt(end)!);
           if (!whitespace.test(character)) break;
           end += character.length;
@@ -176,6 +179,20 @@ function renderRecord(record: Configuration): string {
 const pureRecords = configurations.map((record) => {
   const text = renderRecord(record);
   return { text, lineCount: text.split('\n').length };
+});
+
+// Full configurations span 51–204 lines. Small, complete projections let normal
+// gaps grow by individual lines without overshooting the requested interval.
+const shortRecords = configurations.map((record) => {
+  const projection: Configuration = {};
+  for (const key of ['id', 'config_key', 'scope', 'status', 'timeout_s']) {
+    if (key in record) projection[key] = record[key];
+  }
+  const text = renderRecord(projection);
+  return {
+    multiline: { text, lineCount: text.split('\n').length },
+    inline: { text: INDENT + JSON.stringify(projection), lineCount: 1 },
+  };
 });
 
 interface CarrierTemplate {
@@ -267,13 +284,20 @@ export interface DocumentOptions {
   /** Whole-book chunk bounds; rangeEnd is exclusive. */
   rangeStart?: number;
   rangeEnd?: number;
-  density?: ReaderSettings['density'];
+  /** Approximate work lines between source slots, with stable natural variation. */
+  workInterval?: number;
   /** Minimum size of occasional long parking regions, not every reading gap. */
   minGapLines?: number;
 }
 
-function configurationBreaks(seed: number, start: number, end: number, density: ReaderSettings['density']): Set<number> {
-  const [minimum, spread] = density === 'extra-sparse' ? [5, 5] : density === 'sparse' ? [8, 7] : [12, 9];
+function intervalScale(interval: number): number {
+  return (interval - WORK_INTERVAL_RANGE.min) / (WORK_INTERVAL_RANGE.max - WORK_INTERVAL_RANGE.min);
+}
+
+function configurationBreaks(seed: number, start: number, end: number, interval: number): Set<number> {
+  const scale = intervalScale(interval);
+  const minimum = Math.round(12 - 7 * scale);
+  const spread = Math.round(9 - 4 * scale);
   const breaks = new Set<number>();
   let index = 0;
   let group = 0;
@@ -302,9 +326,9 @@ export function buildDocument(book: Book, chunks: TextChunk[], options: Document
   const count = integer(options.count, 24, 1, 120);
   const end = Math.min(rangeEnd, start + count);
   const gap = integer(options.minGapLines, 50, 0, 2000);
-  const density = options.density ?? 'comfortable';
+  const workInterval = normalizeWorkInterval(options.workInterval);
   const seed = hashBook(book.id);
-  const breaks = configurationBreaks(seed, start, end, density);
+  const breaks = configurationBreaks(seed, start, end, workInterval);
   const prefix = `{
   "reqid": ${JSON.stringify(book.id)},
   "code": 0,
@@ -320,6 +344,17 @@ export function buildDocument(book: Book, chunks: TextChunk[], options: Document
     records.push(record);
     nextLine += record.lineCount;
   };
+  const addShort = (key: number, lines: number) => {
+    let ordinal = 0;
+    while (lines > 0) {
+      const cursor = plannedValue(seed, key, 0x1d9e57ab) + ordinal++ * 17;
+      const variants = shortRecords[cursor % shortRecords.length];
+      const record = variants.multiline.lineCount <= lines ? variants.multiline : variants.inline;
+      records.push(record);
+      nextLine += record.lineCount;
+      lines -= record.lineCount;
+    }
+  };
 
   for (let index = start; index < end; index++) {
     const chunk = chunks[index];
@@ -329,11 +364,16 @@ export function buildDocument(book: Book, chunks: TextChunk[], options: Document
       // A dependable parking region is available even in a one-chapter window.
       let ordinal = 0;
       while (nextLine + template.lineIndex - 1 < gap) addPure(index ^ 0x24a1, ordinal++);
-    } else if (breaks.has(index)) {
-      const multiplier = density === 'extra-sparse' ? 1.7 : density === 'sparse' ? 1.3 : 1;
-      const longGap = Math.ceil(gap * (multiplier + (plannedValue(seed, index, 0x7124ac8d) % 36) / 100));
-      let ordinal = 0;
-      while (nextLine + template.lineIndex - lastSlotLine - 1 < longGap) addPure(index, ordinal++);
+    } else {
+      const variedGap = Math.round(workInterval * (0.65 + (plannedValue(seed, index, 0x3e15c29d) % 71) / 100));
+      if (breaks.has(index)) {
+        const multiplier = 1 + intervalScale(workInterval) * 0.7;
+        const longGap = Math.max(variedGap, Math.ceil(gap * (multiplier + (plannedValue(seed, index, 0x7124ac8d) % 36) / 100)));
+        let ordinal = 0;
+        while (nextLine + template.lineIndex - lastSlotLine - 1 < longGap) addPure(index, ordinal++);
+      } else {
+        addShort(index, Math.max(0, variedGap - (nextLine + template.lineIndex - lastSlotLine - 1)));
+      }
     }
     lastSlotLine = nextLine + template.lineIndex;
     records.push({

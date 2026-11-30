@@ -36,7 +36,7 @@ function sourceLanguage(format: DisplayFormat): Extension {
           else if (delimiter[0] === state.fence[0] && delimiter.length >= state.fence.length) state.fence = '';
           stream.skipToEnd(); return 'meta';
         }
-        if (state.fence) { stream.skipToEnd(); return 'string'; }
+        if (state.fence) { stream.skipToEnd(); return null; }
         if (stream.match(/^\s*#{1,6}\s/u)) { stream.skipToEnd(); return 'heading'; }
       }
       if (stream.eatSpace()) return null;
@@ -48,16 +48,25 @@ function sourceLanguage(format: DisplayFormat): Extension {
       }
       if ((format === 'xml' || format === 'html') && stream.match(/^<\/?[\w:-]+/u)) return 'tagName';
       if ((format === 'xml' || format === 'html') && stream.match(/^&(?:#x[\da-f]+|#\d+|[a-z]+);/iu)) return 'character';
-      if (format === 'markdown' && stream.match(/^`[^`]*`/u)) return 'string';
-      if (format === 'markdown' && stream.match(/^\[[^\]]+\]/u)) return 'labelName';
+      if (format === 'markdown' && stream.match(/^`[^`]*`/u)) return 'monospace';
+      if (format === 'markdown' && stream.match(/^\[[^\]]+\]/u)) return 'link';
       if (format === 'log' && stream.match(/^\d{4}-\d\d-\d\dT[\d:.]+Z/u)) return 'comment';
       if ((format === 'log' || format === 'tests' || format === 'http') && stream.match(/^(?:INFO|DEBUG|PASS|WARN|ERROR|GET|POST|PUT|PATCH|DELETE|HEAD)\b/u)) return 'keyword';
       const quote = stream.match(/^(?:[eE])?("""|'''|"|')/u);
-      if (quote) { state.quote = (quote as RegExpMatchArray)[1]; return quoted(stream, state); }
+      if (quote) {
+        state.quote = (quote as RegExpMatchArray)[1];
+        const token = quoted(stream, state);
+        return (format === 'http' || format === 'yaml') && !state.quote && stream.match(/^\s*:/u, false) ? 'propertyName' : token;
+      }
       if (stream.match(/^(?:true|false|null|True|False|None)\b/u)) return 'bool';
       if (stream.match(/^(?:def|import|from|return|assert|if|else|for|in|class|with|as|SELECT|FROM|WHERE|INSERT|INTO|VALUES|CREATE|TEMP|TABLE|INDEX|ON|CONFLICT|DO|NOTHING|PRIMARY|KEY|NOT|NULL|BEGIN|COMMIT|GROUP|BY|ORDER|LIMIT|AS|IF|EXISTS)\b/iu)) return 'keyword';
       if (stream.match(/^-?\d+(?:\.\d+)?\b/u)) return 'number';
-      if (stream.match(/^[\w.-]+(?=\s*[:=])/u)) return 'propertyName';
+      if ((format === 'python' || format === 'notebook') && stream.match(/^[\w.]+(?=\s*\()/u)) return 'variableName.function';
+      if (stream.match(/^[\w.-]+(?=\s*[:=])/u)) {
+        if (format === 'xml' || format === 'html') return 'attributeName';
+        if (format === 'python' || format === 'notebook') return 'variableName';
+        return 'propertyName';
+      }
       if (stream.match(/^[\w.-]+/u)) return null;
       const character = stream.next();
       return character && /[{}[\]()]/u.test(character) ? 'bracket' : null;
@@ -71,6 +80,8 @@ export function editorLanguage(format: DisplayFormat = 'json'): Extension {
   const existing = languageCache.get(format);
   if (existing) return existing;
   const name = getDisplayFormat(format).language;
+  // HighlightStyle uses theme variables, so changing colors never invalidates
+  // the parser or replaces the document, selection, folds, and reading anchors.
   const extension = [
     sourceLanguage(format), syntaxHighlighting(editorHighlight),
     EditorView.editorAttributes.of({ class: 'cm-format-' + format }),

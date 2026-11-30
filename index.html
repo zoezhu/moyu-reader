@@ -3,10 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#18191d" />
+    <meta name="theme-color" content="#141414" />
     <meta name="description" content="Local code workspace" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <title>Code Workbench</title>
+    <script>
+      // Restore the palette before CSS and the application paint.
+      try {
+        const theme = JSON.parse(localStorage.getItem('workbench-settings') || '{}').colorTheme;
+        document.documentElement.dataset.colorTheme = theme === 'cursor-light' ? 'cursor-light' : 'cursor-dark';
+        if (theme === 'cursor-light') document.querySelector('meta[name="theme-color"]').content = '#FCFCFC';
+      } catch { /* Use the default dark palette when storage is unavailable. */ }
+    </script>
   </head>
   <body>
     <div id="root"></div>
