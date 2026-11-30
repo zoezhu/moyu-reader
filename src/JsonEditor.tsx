@@ -25,6 +25,7 @@ export interface NavigationTarget {
   readingDirection?: ReadingDirection;
 }
 export interface JsonEditorHandle {
+  focus: () => void;
   find: () => void;
   park: () => boolean;
   resume: () => void;
@@ -720,6 +721,7 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
   }, [props.fontSize, props.colorTheme]);
 
   useImperativeHandle(ref, () => ({
+    focus: () => view.current?.focus(),
     find: () => { cancelReadingSteps(); if (view.current) openSearchPanel(view.current); },
     anchor: getAnchor,
     moveReading,

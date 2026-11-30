@@ -188,6 +188,19 @@ svg { flex-shrink: 0; vertical-align: middle; }
 .tab-close:hover { background: var(--hover-background); color: var(--foreground); }
 .file-tab:not(.active) .tab-close { visibility: hidden; }
 .file-tab:hover .tab-close { visibility: visible; }
+.workspace-tab { display: flex; align-items: stretch; position: relative; flex-shrink: 0; border-right: 1px solid var(--border); }
+.workspace-tab .file-tab { border-right: none; padding-right: 33px; }
+.workspace-tab-close { position: absolute; right: 8px; top: 10px; display: flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 3px; color: var(--muted); visibility: hidden; }
+.workspace-tab:hover .workspace-tab-close, .workspace-tab.active .workspace-tab-close, .workspace-tab:focus-within .workspace-tab-close { visibility: visible; }
+.workspace-tab-close:hover { background: var(--hover-background); color: var(--foreground); }
+.workspace-editor-area { display: flex; flex: 1; min-height: 0; position: relative; overflow: hidden; }
+.workspace-editor-area > .editor-container { width: 100%; }
+.workspace-no-file > .editor-container { visibility: hidden; }
+.workspace-empty { position: absolute; inset: 70px 20px auto; display: flex; align-items: center; flex-direction: column; gap: 14px; padding: 20px; color: var(--muted); text-align: center; pointer-events: none; }
+.workspace-empty strong { color: var(--foreground); font-size: 18px; font-weight: 500; }
+.workspace-empty span { font-size: 13px; line-height: 1.7; }
+.workspace-empty .button { pointer-events: auto; }
+.library-path { margin-top: 5px; color: var(--muted); font: 12px/1.5 monospace; overflow-wrap: anywhere; }
 .breadcrumbs { display: flex; align-items: center; gap: 7px; height: 30px; min-height: 30px; overflow: hidden; padding: 0 18px; border-bottom: 1px solid var(--border); background: var(--editor-background); color: var(--muted); font-size: 12px; white-space: nowrap; user-select: none; }
 .breadcrumb-item { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
 .breadcrumbs > svg { color: var(--subtle-foreground); }

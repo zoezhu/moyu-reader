@@ -30,6 +30,41 @@ export interface Book {
   warnings: string[];
 }
 
+interface WorkspaceNodeBase {
+  id: string;
+  name: string;
+  parentId: string | null;
+}
+
+export interface WorkspaceFolderNode extends WorkspaceNodeBase {
+  kind: 'folder';
+}
+
+export interface WorkspaceFileNode extends WorkspaceNodeBase {
+  kind: 'file';
+  displayFormat: DisplayFormat;
+  bookId?: string;
+  /** Initial work content before a document is imported into this file. */
+  template?: 'schema' | 'settings';
+}
+
+export type WorkspaceNode = WorkspaceFolderNode | WorkspaceFileNode;
+
+export interface WorkspaceTrashEntry {
+  id: string;
+  nodes: WorkspaceNode[];
+  deletedAt: number;
+}
+
+export interface WorkspaceState {
+  version: 1;
+  nodes: WorkspaceNode[];
+  activeFileId: string | null;
+  openFileIds: string[];
+  expandedFolderIds: string[];
+  trash: WorkspaceTrashEntry[];
+}
+
 export interface ReadingProgress {
   bookId: string;
   sourceOffset: number;

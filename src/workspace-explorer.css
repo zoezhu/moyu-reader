@@ -1,0 +1,46 @@
+.wx-explorer { display: flex; flex-direction: column; flex: 0 1 48%; min-height: 120px; min-width: 0; user-select: none; }
+.wx-heading { display: flex; align-items: center; gap: 7px; min-height: 37px; padding: 0 10px 0 17px; color: var(--secondary-foreground); font-size: 12px; font-weight: 500; }
+.wx-heading > span { flex: 1; min-width: 0; white-space: nowrap; }
+.wx-tools { display: flex; align-items: center; gap: 1px; }
+.wx-icon-button { display: inline-flex; align-items: center; justify-content: center; width: 23px; height: 24px; border-radius: 4px; color: var(--muted); flex-shrink: 0; }
+.wx-icon-button:hover { background: var(--hover-background); color: var(--foreground); }
+.wx-root { display: flex; align-items: center; gap: 5px; height: 29px; min-height: 29px; padding: 0 9px 0 11px; color: var(--secondary-foreground); font-size: 12px; font-weight: 600; letter-spacing: .035em; cursor: pointer; }
+.wx-root:hover { background: var(--list-hover-background); }
+.wx-root .wx-local { margin-left: auto; color: var(--subtle-foreground); font-size: 9px; letter-spacing: .08em; }
+.wx-root > .wx-icon-button { opacity: 0; }
+.wx-root:hover > .wx-icon-button, .wx-root:focus-within > .wx-icon-button { opacity: 1; }
+.wx-scroll { overflow: auto; flex: 1; min-height: 50px; padding-bottom: 12px; }
+.wx-tree { min-height: 28px; padding-top: 2px; }
+.wx-entry { min-width: 0; }
+.wx-row { position: relative; display: flex; align-items: center; gap: 6px; width: 100%; min-width: calc(128px + var(--wx-depth) * 14px); height: 29px; padding: 0 7px 0 calc(12px + var(--wx-depth) * 14px); color: var(--secondary-foreground); font-size: 13px; border: 1px solid transparent; cursor: pointer; outline-offset: -1px; }
+.wx-row:hover { background: var(--list-hover-background); }
+.wx-row.is-active { color: var(--foreground); }
+.wx-row.is-selected { background: var(--list-selection-background); color: var(--foreground); }
+.wx-row > svg { color: var(--icon-foreground); }
+.wx-row > .format-file-icon { width: 16px; min-width: 16px; }
+.wx-chevron-space { width: 14px; flex-shrink: 0; }
+.wx-label { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.wx-count { margin-left: auto; color: var(--subtle-foreground); font-size: 11px; }
+.wx-row-actions { display: none; align-items: center; gap: 0; flex-shrink: 0; margin-left: auto; }
+.wx-row:hover .wx-row-actions, .wx-row:focus-within .wx-row-actions { display: flex; }
+.wx-row:hover .wx-count, .wx-row:focus-within .wx-count { display: none; }
+.wx-row-actions .wx-icon-button { width: 21px; height: 23px; }
+.wx-guides { position: absolute; left: 18px; top: -1px; bottom: -1px; display: flex; pointer-events: none; }
+.wx-guides i { display: block; width: 14px; height: 100%; border-left: 1px solid var(--border); }
+.wx-name-editor { min-width: 0; padding: 0 7px 3px calc(12px + var(--wx-depth) * 14px); color: var(--icon-foreground); }
+.wx-name-row { display: flex; align-items: center; gap: 6px; min-height: 29px; }
+.wx-name-row input { flex: 1; min-width: 0; width: 100%; height: 25px; padding: 2px 5px; border: 1px solid var(--color-blue); border-radius: 0; background: var(--input-background); color: var(--input-foreground); outline: none; font-size: 13px; }
+.wx-name-row input[aria-invalid="true"] { border-color: var(--error-border); }
+.wx-name-help, .wx-name-error { margin: 3px 0 2px 42px; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.wx-name-help { color: var(--muted); }
+.wx-name-error { padding: 5px 7px; color: var(--error-foreground); background: var(--error-background); border: 1px solid var(--error-border); }
+.wx-empty { padding: 10px 17px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+.wx-error { margin: 6px 10px; padding: 7px 9px; color: var(--error-foreground); background: var(--error-background); border: 1px solid var(--error-border); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.wx-context-menu { position: fixed; z-index: 80; min-width: 184px; max-width: calc(100vw - 12px); padding: 5px; border: 1px solid var(--control-border); border-radius: 6px; background: var(--widget-background); color: var(--foreground); box-shadow: 0 6px 20px var(--shadow); font-size: 13px; }
+.wx-context-menu > button { display: flex; align-items: center; gap: 9px; width: 100%; height: 29px; padding: 0 9px; border-radius: 3px; text-align: left; }
+.wx-context-menu > button:hover, .wx-context-menu > button:focus-visible { background: var(--list-hover-background); outline: none; }
+.wx-context-menu > button > svg { color: var(--icon-foreground); }
+.wx-context-menu > button > span { flex: 1; }
+.wx-context-menu kbd { margin-left: 12px; color: var(--muted); font-family: inherit; font-size: 11px; line-height: 1.4; }
+.wx-menu-divider { height: 1px; margin: 4px 3px; background: var(--border); }
+@media (hover: none) { .wx-row-actions { display: flex; } .wx-root > .wx-icon-button { opacity: 1; } .wx-count { display: none; } }

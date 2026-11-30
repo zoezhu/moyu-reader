@@ -1,53 +1,41 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArrowLeft, ArrowRight, Braces, Check, ChevronDown, ChevronRight, CircleHelp, FileJson, Files, Folder, FolderOpen, Info, ListTree, Loader2, MoreHorizontal, PanelBottom, Pencil, Redo2, RotateCcw, Search, Settings, ShieldCheck, Trash2, Undo2, Upload, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Braces, Check, ChevronDown, ChevronRight, CircleHelp, FileJson, Files, Info, ListTree, Loader2, MoreHorizontal, PanelBottom, Pencil, Redo2, RotateCcw, Search, Settings, ShieldCheck, Trash2, Undo2, Upload, X } from 'lucide-react';
 import { JsonEditor, type EditorStatus, type JsonEditorHandle, type NavigationTarget } from './JsonEditor';
 import { PositionIndicator, type PositionIndicatorHandle } from './PositionIndicator';
 import { ChapterOutline, ChapterQuickList } from './ChapterLists';
 import { Modal } from './Modal';
 import { ReaderSettingsPanel } from './ReaderSettingsPanel';
-import { FormatContextBar, FormatIcon, FormatSelect, formatFolder } from './DisplayFormatControls';
+import { FormatContextBar, FormatIcon, FormatSelect } from './DisplayFormatControls';
+import { WorkspaceExplorer } from './WorkspaceExplorer';
+import { useWorkspace } from './useWorkspace';
+import { closeWorkspaceFile, createWorkspaceNode, openWorkspaceFile, removeWorkspaceNode, renameWorkspaceNode, restoreLastWorkspaceDelete, workspacePath } from './lib/workspace';
 import { displayFileName, getDisplayFormat } from './lib/display-formats';
 import { chunkBook, buildDocument, findChunkAtOffset, getReadingSections } from './lib/document';
 import { importBook } from './lib/importers';
-import { deleteBook, getBooks, getProgress, readActiveBook, readSettings, saveBook, saveProgress, writeActiveBook, writeSettings } from './lib/storage';
+import { getProgress, readSettings, saveProgress, writeActiveBook, writeSettings } from './lib/storage';
 import { READING_SHORTCUTS, getReadingDirection, readingKeyLabel } from './lib/reading-shortcut';
 import { applyColorTheme } from './lib/color-theme';
 import { normalizeBodyLength, normalizeWorkInterval } from './lib/reading-rhythm';
 import { demoBook } from './data/demo';
 import templateData from './data/config-template.json';
-import type { Book, Chapter, DocumentModel, ReaderSettings, ReadingDirection, TextChunk } from './types';
+import type { Book, Chapter, DocumentModel, ReaderSettings, ReadingDirection, TextChunk, WorkspaceFileNode } from './types';
 
 type ModalName = 'import' | 'settings' | 'quick' | 'help' | null;
-type TabName = 'reader' | 'schema' | 'settings';
 interface LogEntry { time: string; message: string; warning?: boolean }
 const WINDOW_SIZE = 24;
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 const mod = isMac ? '⌘' : 'Ctrl';
 const formatSize = (size: number) => size < 1024 * 1024 ? Math.max(1, Math.round(size / 1024)) + ' KB' : (size / 1024 / 1024).toFixed(1) + ' MB';
 
-function AliasInput({ book, onSave, disabled }: { book: Book; onSave: (book: Book, alias: string) => void; disabled?: boolean }) {
-  const [value, setValue] = useState(book.alias);
-  useEffect(() => setValue(book.alias), [book.alias]);
-  return <input aria-label={'显示名称 ' + book.name} className="text-input alias-input" value={value} disabled={disabled} maxLength={80} onChange={event => setValue(event.target.value)} onBlur={() => {
-    const name = value.trim().replace(/[\\/<>:"|?*]/g, '_');
-    if (!name) { setValue(book.alias); return; }
-    setValue(name);
-    onSave(book, name);
-  }} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); }} />;
-}
-
 export default function App() {
-  const [books, setBooks] = useState<Book[]>([]);
-  const [hydrated, setHydrated] = useState(false);
-  const [activeBookId, setActiveBookId] = useState(demoBook.id);
   const [settings, setSettings] = useState<ReaderSettings>(readSettings);
-  const [activeTab, setActiveTab] = useState<TabName>('reader');
   const [editorStatus, setEditorStatus] = useState<EditorStatus>({ editing: false, modified: false, canUndo: false, canRedo: false });
   const [modal, setModal] = useState<ModalName>(null);
   const [busy, setBusy] = useState(false);
   const [importMessage, setImportMessage] = useState('');
   const [importError, setImportError] = useState('');
   const [importNotice, setImportNotice] = useState('');
+  const [importTargetId, setImportTargetId] = useState<string | null>(null);
   const [toast, setToast] = useState('');
   const [dragging, setDragging] = useState(false);
   const [windowStart, setWindowStart] = useState(0);
@@ -56,8 +44,6 @@ export default function App() {
   const [query, setQuery] = useState('');
   const [quickSelection, setQuickSelection] = useState(0);
   const [outlineOpen, setOutlineOpen] = useState(true);
-  const [configOpen, setConfigOpen] = useState(false);
-  const [responsesOpen, setResponsesOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(254);
   const [windowHeight, setWindowHeight] = useState(window.innerHeight);
   const [windowWidth, setWindowWidth] = useState(window.innerWidth);
@@ -65,7 +51,6 @@ export default function App() {
   const [navigation, setNavigation] = useState<NavigationTarget>({ key: 0, chunkIndex: 0, mode: 'read' });
   const [history, setHistory] = useState<number[]>([0]);
   const [historyIndex, setHistoryIndex] = useState(0);
-  const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [panelTab, setPanelTab] = useState<'output' | 'problems'>('output');
   const [logs, setLogs] = useState<LogEntry[]>([{ time: new Date().toLocaleTimeString('zh-CN', { hour12: false }), message: 'Local workspace ready' }]);
   const editor = useRef<JsonEditorHandle>(null);
@@ -76,11 +61,24 @@ export default function App() {
   const sourceOffsetRef = useRef(0);
   const readyBook = useRef('');
   const restoreVersion = useRef(0);
-  const blockedProgress = useRef(new Set<string>());
   const sequence = useRef(1);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveFailureShown = useRef(false);
   const parkedRef = useRef(false);
+  const notify = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(''), 4000);
+  }, []);
+  const log = useCallback((message: string, warning = false) => {
+    setLogs(previous => [...previous.slice(-39), { time: new Date().toLocaleTimeString('zh-CN', { hour12: false }), message, warning }]);
+  }, []);
+  const { books, workspace, workspaceRef, hydrated, updateWorkspace } = useWorkspace({ initialFormat: settings.displayFormat, notify, log });
+  const workspaceFiles = useMemo(() => workspace.nodes.filter((node): node is WorkspaceFileNode => node.kind === 'file'), [workspace.nodes]);
+  const activeFile = workspaceFiles.find(file => file.id === workspace.activeFileId);
+  const activeFormat = activeFile?.displayFormat ?? settings.displayFormat;
+  const importTarget = workspaceFiles.find(file => file.id === importTargetId);
+  const openFiles = workspace.openFileIds.map(id => workspaceFiles.find(file => file.id === id)).filter((file): file is WorkspaceFileNode => !!file);
   const chunkCache = useRef<{ book: Book; bodyLength: number; chunks: TextChunk[] } | null>(null);
   const chunksFor = useCallback((source: Book, bodyLength: number) => {
     const cached = chunkCache.current;
@@ -92,10 +90,17 @@ export default function App() {
   }, []);
   parkedRef.current = parked;
   const allBooks = useMemo(() => [demoBook, ...books], [books]);
-  const book = allBooks.find(item => item.id === activeBookId) ?? demoBook;
-  const displayFormat = getDisplayFormat(settings.displayFormat);
-  const readerFileName = displayFileName(book.alias, settings.displayFormat);
-  const readerFolder = formatFolder[settings.displayFormat];
+  const boundBook = allBooks.find(item => item.id === activeFile?.bookId);
+  const emptyBook = useMemo<Book>(() => ({ id: `empty:${activeFile?.id ?? 'workspace'}`, name: '', alias: '', format: 'txt', text: '', chapters: [], importedAt: 0, size: 0, warnings: [] }), [activeFile?.id]);
+  const book = boundBook ?? emptyBook;
+  const activeTab = boundBook ? 'reader' : activeFile?.template ?? 'reader';
+  const displayFormat = getDisplayFormat(activeFormat);
+  const readerFileName = activeFile?.name ?? 'Workspace';
+  const readerFolder = activeFile ? workspacePath(workspace, activeFile.id).slice(0, -1).join(' / ') || 'workspace' : 'workspace';
+  const libraryFiles = workspaceFiles.flatMap(file => {
+    const source = allBooks.find(item => item.id === file.bookId);
+    return source ? [{ file, source }] : [];
+  });
   const chunks = useMemo(() => chunksFor(book, settings.bodyLength), [book.id, book.text, book.chapters, settings.bodyLength, chunksFor]);
   const chunksRef = useRef(chunks);
   chunksRef.current = chunks;
@@ -114,16 +119,17 @@ export default function App() {
   const gapRef = useRef(desiredGap);
   if (!parked && !editorStatus.editing && !editorStatus.modified) gapRef.current = desiredGap;
   const minimumGap = gapRef.current;
-  const readingModel = useMemo(() => buildDocument(book, chunks, { start: windowStart, count: WINDOW_SIZE, rangeStart, rangeEnd, minGapLines: minimumGap, workInterval: settings.workInterval, format: settings.displayFormat }), [book.id, chunks, windowStart, rangeStart, rangeEnd, minimumGap, settings.workInterval, settings.displayFormat]);
+  const readingModel = useMemo(() => buildDocument(book, chunks, { start: windowStart, count: WINDOW_SIZE, rangeStart, rangeEnd, minGapLines: minimumGap, workInterval: settings.workInterval, format: activeFormat }), [book.id, chunks, windowStart, rangeStart, rangeEnd, minimumGap, settings.workInterval, activeFormat]);
   const auxiliaryModel = useMemo<DocumentModel>(() => ({
-    text: JSON.stringify(activeTab === 'settings' ? { editor: { fontSize: settings.fontSize, wordWrap: 'on', displayFormat: settings.displayFormat }, workspace: { storage: 'local', sampleLength: settings.bodyLength, recordSpacing: settings.workInterval, outlineLabels: settings.showChapterTitles ? 'title' : 'symbol' } } : templateData.data.list.find(item => item.id === '114761')?.input_schema, null, 2),
+    text: JSON.stringify(activeTab === 'settings' ? { editor: { fontSize: settings.fontSize, wordWrap: 'on', displayFormat: activeFormat }, workspace: { storage: 'local', sampleLength: settings.bodyLength, recordSpacing: settings.workInterval, outlineLabels: settings.showChapterTitles ? 'title' : 'symbol' } } : templateData.data.list.find(item => item.id === '114761')?.input_schema, null, 2),
     format: 'json',
     slots: [], parkingZones: [], windowStart: 0, windowEnd: 0, totalChunks: 0,
-  }), [activeTab, settings.fontSize, settings.displayFormat, settings.bodyLength, settings.workInterval, settings.showChapterTitles]);
-  const model = activeTab === 'reader' ? readingModel : auxiliaryModel;
+  }), [activeTab, settings.fontSize, activeFormat, settings.bodyLength, settings.workInterval, settings.showChapterTitles]);
+  const emptyModel = useMemo<DocumentModel>(() => ({ text: '', format: activeFormat, slots: [], parkingZones: [], windowStart: 0, windowEnd: 0, totalChunks: 0 }), [activeFormat]);
+  const model = boundBook ? readingModel : activeFile?.template ? auxiliaryModel : emptyModel;
   const documentKey = JSON.stringify(activeTab === 'reader'
-    ? [book.id, activeTab, settings.displayFormat, model.windowStart, model.windowEnd, rangeStart, rangeEnd, settings.bodyLength, settings.workInterval, minimumGap]
-    : [book.id, activeTab]);
+    ? [activeFile?.id, book.id, activeTab, activeFormat, model.windowStart, model.windowEnd, rangeStart, rangeEnd, settings.bodyLength, settings.workInterval, minimumGap]
+    : [activeFile?.id, book.id, activeTab]);
   const currentChunk = Math.max(rangeStart, Math.min(rangeEnd - 1, findChunkAtOffset(chunks, sourceOffset)));
   const chapterItems = useMemo(() => sections.map((chapter, index) => ({ chapter, index, alias: 'section_' + String(index + 1).padStart(3, '0'), searchTitle: chapter.title.toLocaleLowerCase() })), [sections]);
   const filteredChapters = useMemo(() => {
@@ -132,36 +138,14 @@ export default function App() {
   }, [chapterItems, query]);
   const sidebarVisible = settings.showSidebar && (windowWidth > 680 || mobileSidebarOpen);
 
-  const notify = useCallback((message: string) => {
-    setToast(message);
-    if (toastTimer.current) clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(''), 4000);
-  }, []);
-  const log = useCallback((message: string, warning = false) => {
-    setLogs(previous => [...previous.slice(-39), { time: new Date().toLocaleTimeString('zh-CN', { hour12: false }), message, warning }]);
-  }, []);
   const persistProgress = useCallback((bookId: string, offset: number) => {
-    // A pending debounce, pagehide, or old-book cleanup must not recreate a
-    // bookmark while its book is being removed or after deletion completes.
-    if (blockedProgress.current.has(bookId)) return Promise.resolve();
+    if (bookId.startsWith('empty:')) return Promise.resolve();
     return saveProgress({ bookId, sourceOffset: offset, updatedAt: Date.now() });
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    getBooks().then(saved => {
-      if (!alive) return;
-      const ordered = saved.sort((a, b) => b.importedAt - a.importedAt);
-      setBooks(ordered);
-      const last = readActiveBook();
-      if (last && ordered.some(item => item.id === last)) setActiveBookId(last);
-      log(ordered.length ? ordered.length + ' local document(s) restored' : 'Sample configuration loaded · 200 template records');
-    }).catch(() => {
-      notify('浏览器本地存储不可用，导入内容仅在本次会话中保留。');
-      log('Persistent storage unavailable; session mode enabled', true);
-    }).finally(() => { if (alive) setHydrated(true); });
-    return () => { alive = false; };
-  }, [log, notify]);
+  useLayoutEffect(() => {
+    editor.current?.cancelReadingSteps();
+  }, [activeFile?.id, boundBook?.id]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -171,7 +155,6 @@ export default function App() {
     const currentOffset = sourceOffsetRef.current;
     readyBook.current = '';
     setParked(false);
-    setActiveTab('reader');
     const restore = (offset: number) => {
       if (!alive || restoreVersion.current !== version) return;
       const bounded = Math.max(0, Math.min(offset, Math.max(0, book.text.length - 1)));
@@ -183,9 +166,10 @@ export default function App() {
       setHistory([bounded]);
       setHistoryIndex(0);
       readyBook.current = book.id;
-      writeActiveBook(book.id);
+      if (boundBook) writeActiveBook(book.id);
     };
-    if (alreadyPositioned) restore(currentOffset);
+    if (!boundBook) restore(0);
+    else if (alreadyPositioned) restore(currentOffset);
     else getProgress(book.id).then(progress => restore(progress?.sourceOffset ?? 0)).catch(() => restore(0));
     return () => {
       alive = false;
@@ -253,7 +237,6 @@ export default function App() {
       setHistoryIndex(previous.length - 1);
     }
     setParked(false);
-    setActiveTab('reader');
     if (index < readingModel.windowStart || index >= readingModel.windowEnd) setWindowStart(Math.max(0, index - (readingDirection < 0 ? 18 : 5)));
     sourceOffsetRef.current = offset;
     setSourceOffset(offset);
@@ -296,13 +279,15 @@ export default function App() {
     }
     const rhythmChanged = normalized.bodyLength !== undefined || normalized.workInterval !== undefined;
     setNavigation({ key: sequence.current++, chunkIndex: index, sourceOffset: offset, mode: 'read', restoreTop: normalized.displayFormat !== undefined || rhythmChanged });
-    if (normalized.displayFormat !== undefined) setActiveTab('reader');
+    if (normalized.displayFormat !== undefined && activeFile) {
+      updateWorkspace(previous => ({ ...previous, nodes: previous.nodes.map(node => node.id === activeFile.id && node.kind === 'file' ? { ...node, displayFormat: normalized.displayFormat! } : node) }));
+    }
     setParked(false);
     setSettings(previous => ({ ...previous, ...normalized }));
   };
   const toggleParking = () => {
     editor.current?.stopEditing();
-    if (activeTab !== 'reader') { setActiveTab('reader'); setNavigation({ key: sequence.current++, chunkIndex: currentChunk, sourceOffset: sourceOffsetRef.current, mode: 'read' }); return; }
+    if (!boundBook) return;
     if (parked) {
       editor.current?.resume();
       if (gapRef.current !== desiredGap) setNavigation({ key: sequence.current++, chunkIndex: currentChunk, sourceOffset: sourceOffsetRef.current, mode: 'read' });
@@ -320,14 +305,17 @@ export default function App() {
     if (!sections.length) { editor.current?.find(); return; }
     setQuery(''); setQuickSelection(0); setModal('quick');
   }, [sections]);
-  const openImport = () => { setImportError(''); setImportNotice(''); setModal('import'); };
+  const openImport = (fileId: string | null = null) => {
+    if (!hydrated || busy) return;
+    setImportTargetId(fileId); setImportError(''); setImportNotice(''); setModal('import');
+  };
   const moveReading = (direction: ReadingDirection) => {
-    if (activeTab !== 'reader') return;
+    if (!boundBook) return;
     if (parked) { toggleParking(); return; }
     editor.current?.moveReading(direction);
   };
   const onReadingEnd = (direction: ReadingDirection, confirmed: boolean) => {
-    if (activeTab !== 'reader' || editorStatus.editing) return false;
+    if (!boundBook || editorStatus.editing) return false;
     if (direction < 0) {
       notify(currentSection ? '已到当前章节开头，可从大纲选择上一章' : '已到文件开头');
       return false;
@@ -409,10 +397,17 @@ export default function App() {
     if (modal || activeTab !== 'reader') editor.current?.cancelReadingSteps();
   }, [modal, activeTab]);
 
-  const handleFiles = async (files: FileList | File[]) => {
-    if (busy || !files.length) return;
+  const handleFiles = async (files: FileList | File[], targetId: string | null = importTargetId) => {
+    if (busy || !hydrated || !files.length) return;
+    if (targetId && files.length !== 1) {
+      setImportError('每个工作区文件一次导入一份文档，请选择一个文件。'); setModal('import'); return;
+    }
+    const initialTarget = workspaceRef.current.nodes.find(node => node.id === targetId && node.kind === 'file');
+    if (targetId && !initialTarget) { notify('目标文件已不存在，请重新选择。'); return; }
+    const parentId = initialTarget?.parentId ?? activeFile?.parentId ?? null;
+    setImportTargetId(targetId);
     setModal('import'); setBusy(true); setImportError(''); setImportNotice('');
-    let last: Book | undefined;
+    let importedCount = 0;
     const failures: string[] = [];
     const notices: string[] = [];
     try {
@@ -420,25 +415,31 @@ export default function App() {
         setImportMessage('正在读取 ' + file.name);
         try {
           const imported = await importBook(file, message => setImportMessage(message));
-          try { await saveBook(imported); }
-          catch { imported.warnings.push('本地保存失败，此文件仅在本次会话可用。'); }
-          setBooks(previous => [imported, ...previous]);
-          log(imported.alias + ' loaded · ' + imported.chapters.length + ' symbols');
+          updateWorkspace(previous => {
+            let next = previous;
+            let fileId = targetId;
+            if (fileId && !next.nodes.some(node => node.id === fileId && node.kind === 'file')) throw new Error('目标文件已不存在。');
+            if (!fileId) {
+              const destination = next.nodes.some(node => node.id === parentId && node.kind === 'folder') ? parentId : null;
+              const name = displayFileName(imported.alias, activeFormat);
+              next = createWorkspaceNode(next, 'file', destination, name, activeFormat);
+              fileId = next.activeFileId;
+            }
+            next = { ...next, nodes: next.nodes.map(node => node.id === fileId && node.kind === 'file' ? { ...node, bookId: imported.id } : node) };
+            return openWorkspaceFile(next, fileId!);
+          }, imported);
+          importedCount++;
+          log('Local document imported · ' + imported.chapters.length + ' symbols');
           for (const warning of imported.warnings) {
             log(warning, true);
             notices.push(file.name + '：' + warning);
           }
-          last = imported;
         } catch (error) {
           failures.push(file.name + '：' + (error instanceof Error ? error.message : '无法读取此文件'));
           log('Document import failed (' + file.name.split('.').at(-1) + ')', true);
         }
       }
-      if (last) {
-        setActiveBookId(last.id);
-        setActiveTab('reader');
-        notify('已导入，可以开始浏览');
-      }
+      if (importedCount) notify(targetId ? '文档已导入当前文件' : `已新增 ${importedCount} 个文件`);
       setImportNotice(notices.join('\n'));
       if (failures.length) setImportError(failures.join('\n'));
       else if (!notices.length) setModal(null);
@@ -448,24 +449,32 @@ export default function App() {
     }
   };
 
-  const removeBook = async (id: string) => {
-    if (blockedProgress.current.has(id)) return;
-    blockedProgress.current.add(id);
-    try { await deleteBook(id); }
-    catch {
-      blockedProgress.current.delete(id);
-      if (readyBook.current === id) void persistProgress(id, sourceOffsetRef.current).catch(() => {});
-      notify('无法移除本地副本，请重试'); return;
-    }
-    setBooks(previous => previous.filter(item => item.id !== id));
-    setActiveBookId(previous => previous === id ? demoBook.id : previous);
-    setPendingDelete(null);
+  const createNode = (kind: 'file' | 'folder', parentId: string | null, name: string) => {
+    updateWorkspace(previous => createWorkspaceNode(previous, kind, parentId, name, activeFormat));
   };
-  const renameBook = async (item: Book, alias: string) => {
-    if (alias === item.alias) return;
-    const updated = { ...item, alias };
-    try { await saveBook(updated); setBooks(previous => previous.map(existing => existing.id === item.id ? updated : existing)); }
-    catch { notify('显示名称保存失败'); }
+  const renameNode = (id: string, name: string) => {
+    const next = updateWorkspace(previous => renameWorkspaceNode(previous, id, name));
+    const renamed = next.nodes.find(node => node.id === id);
+    if (id === activeFile?.id && renamed?.kind === 'file' && renamed.displayFormat !== activeFormat) changeSettings({ displayFormat: renamed.displayFormat });
+  };
+  const deleteNode = (id: string) => {
+    updateWorkspace(previous => removeWorkspaceNode(previous, id));
+    notify('已移除，可在资源管理器中撤销删除');
+  };
+  const restoreNode = () => {
+    updateWorkspace(restoreLastWorkspaceDelete);
+    notify('已恢复删除的文件');
+  };
+  const openFile = (id: string) => {
+    if (busy || !hydrated) return;
+    editor.current?.cancelReadingSteps();
+    updateWorkspace(previous => openWorkspaceFile(previous, id));
+    setParked(false); setMobileSidebarOpen(false); setModal(null);
+    requestAnimationFrame(() => editor.current?.focus());
+  };
+  const closeFile = (id: string) => {
+    if (busy) return;
+    updateWorkspace(previous => closeWorkspaceFile(previous, id));
   };
   const onPosition = useCallback((nextLine: number, offset: number | null, column = 1) => {
     positionIndicator.current?.update(nextLine, column);
@@ -499,29 +508,19 @@ export default function App() {
     const up = () => { element.removeEventListener('pointermove', move); element.removeEventListener('pointerup', up); };
     element.addEventListener('pointermove', move); element.addEventListener('pointerup', up);
   };
-  const openAuxiliary = (tab: TabName) => {
-    setActiveTab(tab); setParked(false);
-    if (tab === 'reader') setNavigation({ key: sequence.current++, chunkIndex: currentChunk, sourceOffset: sourceOffsetRef.current, mode: 'read' });
-  };
-  const openBook = (id: string) => {
-    setActiveBookId(id);
-    openAuxiliary('reader');
-    setMobileSidebarOpen(false);
-    setModal(null);
-  };
   const problems = logs.filter(entry => entry.warning);
 
   return <div className={'workbench' + (sidebarVisible ? '' : ' sidebar-hidden') + (windowWidth <= 680 ? ' mobile-layout' : '')} style={{ '--sidebar-width': sidebarWidth + 'px' } as CSSProperties}
     onDragEnter={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); dragDepth.current++; setDragging(true); } }}
     onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; } }}
     onDragLeave={event => { if (event.dataTransfer.types.includes('Files')) { dragDepth.current--; if (dragDepth.current <= 0) setDragging(false); } }}
-    onDrop={event => { event.preventDefault(); dragDepth.current = 0; setDragging(false); if (event.dataTransfer.files.length) void handleFiles(event.dataTransfer.files); }}>
-    <input className="sr-only" tabIndex={-1} type="file" multiple accept=".txt,.epub,.pdf" ref={fileInput} onChange={event => { if (event.target.files) void handleFiles(event.target.files); }} aria-label="选择本地文件" />
+    onDrop={event => { event.preventDefault(); dragDepth.current = 0; setDragging(false); if (event.dataTransfer.files.length) void handleFiles(event.dataTransfer.files, modal === 'import' ? importTargetId : null); }}>
+    <input className="sr-only" tabIndex={-1} type="file" multiple={importTargetId === null} accept=".txt,.epub,.pdf" ref={fileInput} onChange={event => { if (event.target.files) void handleFiles(event.target.files); }} aria-label="选择本地文件" />
     <header className="titlebar">
       <span className="brand-mark"><Braces size={20} /></span><span className="workspace-title">CODE WORKBENCH</span>
       <div className="titlebar-history"><button className="icon-button" onClick={() => goHistory(-1)} disabled={historyIndex === 0} title="后退" aria-label="后退"><ArrowLeft size={17} /></button><button className="icon-button" onClick={() => goHistory(1)} disabled={historyIndex >= history.length - 1} title="前进" aria-label="前进"><ArrowRight size={17} /></button></div>
       <button className="command-button" onClick={openQuick} aria-label="搜索章节或符号"><Search size={14} /><span>搜索文件中的符号</span><span className="kbd">{mod} ⇧ O</span></button>
-      <div className="titlebar-actions"><button className="import-button" onClick={openImport}><Upload size={14} />导入</button><button className="icon-button" onClick={() => setModal('settings')} title="设置" aria-label="打开设置"><MoreHorizontal size={18} /></button></div>
+      <div className="titlebar-actions"><button className="import-button" onClick={() => openImport()} disabled={!hydrated || busy}><Upload size={14} />导入</button><button className="icon-button" onClick={() => setModal('settings')} title="设置" aria-label="打开设置"><MoreHorizontal size={18} /></button></div>
     </header>
     <nav className="activitybar" aria-label="工作区导航">
       <button className={'activity-button' + (sidebarVisible ? ' active' : '')} title="资源管理器" aria-label="切换资源管理器" onClick={toggleSidebar}><Files size={22} /></button>
@@ -532,17 +531,10 @@ export default function App() {
       <button className="activity-button" title="设置" aria-label="设置" onClick={() => setModal('settings')}><Settings size={21} /></button>
     </nav>
     <aside className="sidebar" aria-label="资源管理器">
-      <div className="sidebar-heading"><span>资源管理器</span><button className="icon-button" title="管理本地文件" aria-label="管理本地文件" onClick={openImport}><MoreHorizontal size={17} /></button></div>
-      <div className="sidebar-scroll">
-        <div className="workspace-heading"><ChevronDown size={15} /><span>WORKSPACE</span><span className="workspace-badge">LOCAL</span></div>
-        <div className="tree">
-          <button className="tree-row" onClick={() => setConfigOpen(!configOpen)}>{configOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<Folder size={15} className="muted" /><span>config</span></button>
-          {configOpen && <><button className={'tree-row indent-2' + (activeTab === 'schema' ? ' active' : '')} onClick={() => openAuxiliary('schema')}><Braces size={15} className="yellow" /><span className="tree-label">schema.json</span></button><button className={'tree-row indent-2' + (activeTab === 'settings' ? ' active' : '')} onClick={() => openAuxiliary('settings')}><Braces size={15} className="yellow" /><span className="tree-label">settings.json</span></button></>}
-          <button className="tree-row" onClick={() => setResponsesOpen(!responsesOpen)}>{responsesOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<FolderOpen size={15} className="muted" /><span>{readerFolder}</span><span className="tree-count">{allBooks.length}</span></button>
-          {responsesOpen && allBooks.map(item => <button key={item.id} className={'tree-row indent-2' + (item.id === activeBookId && activeTab === 'reader' ? ' active' : '')} title={displayFileName(item.alias, settings.displayFormat)} onClick={() => openBook(item.id)}><FormatIcon format={settings.displayFormat} /><span className="tree-label">{displayFileName(item.alias, settings.displayFormat)}</span>{item.id === demoBook.id && <span className="demo-label">示例</span>}</button>)}
-          <button className="tree-row indent" onClick={() => setModal('settings')}><Settings size={14} className="muted" /><span>workspace.settings</span></button>
-        </div>
-      </div>
+      <WorkspaceExplorer workspace={workspace} disabled={busy || !hydrated}
+        onOpen={openFile} onCreate={createNode} onRename={renameNode} onDelete={deleteNode}
+        onImport={openImport} onRestore={restoreNode}
+        onToggleFolder={id => updateWorkspace(previous => ({ ...previous, expandedFolderIds: previous.expandedFolderIds.includes(id) ? previous.expandedFolderIds.filter(item => item !== id) : [...previous.expandedFolderIds, id] }))} />
       {sections.length > 0 && <section className="outline-panel">
         <div className="panel-heading"><button className="outline-heading-button" onClick={() => setOutlineOpen(!outlineOpen)}>{outlineOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<span>大纲</span><span className="outline-count">{sections.length}</span></button><div><button className="icon-button" title="搜索章节" aria-label="搜索章节" onClick={openQuick}><Search size={15} /></button><button className="icon-button" title={settings.showChapterTitles ? '切换为编号显示' : '切换为原始标题'} aria-label="切换章节标题显示" onClick={() => changeSettings({ showChapterTitles: !settings.showChapterTitles })}><MoreHorizontal size={17} /></button></div></div>
         {outlineOpen && <ChapterOutline sections={sections} slots={readingModel.slots} activeId={currentSection?.id} showTitles={settings.showChapterTitles} onSelect={jumpChapter} />}
@@ -553,27 +545,36 @@ export default function App() {
     {windowWidth <= 680 && sidebarVisible && <button className="sidebar-dismiss" aria-label="收起资源管理器" onClick={() => setMobileSidebarOpen(false)} />}
     <main className="editor-column" style={{ '--editor-font-size': settings.fontSize + 'px' } as CSSProperties}>
       <div className="file-tabs" role="tablist" aria-label="打开的文件">
-        <button className={'file-tab' + (activeTab === 'reader' ? ' active' : '')} role="tab" aria-selected={activeTab === 'reader'} onClick={() => openAuxiliary('reader')}><FormatIcon format={settings.displayFormat} /><span className="tab-label">{readerFileName}</span>{activeTab === 'reader' && editorStatus.modified && <span className="tab-dot" title="草稿已修改" />}</button>
-        <button className={'file-tab' + (activeTab === 'schema' ? ' active' : '')} role="tab" aria-selected={activeTab === 'schema'} onClick={() => openAuxiliary('schema')}><Braces size={15} className="yellow" /><span>schema.json</span>{activeTab === 'schema' && editorStatus.modified && <span className="tab-dot" title="草稿已修改" />}</button>
-        <button className={'file-tab' + (activeTab === 'settings' ? ' active' : '')} role="tab" aria-selected={activeTab === 'settings'} onClick={() => openAuxiliary('settings')}><Braces size={15} className="yellow" /><span>settings.json</span>{activeTab === 'settings' && editorStatus.modified && <span className="tab-dot" title="草稿已修改" />}</button>
+        {openFiles.map(file => <div key={file.id} className={'workspace-tab' + (file.id === activeFile?.id ? ' active' : '')}>
+          <button className={'file-tab' + (file.id === activeFile?.id ? ' active' : '')} role="tab" aria-selected={file.id === activeFile?.id} disabled={busy || !hydrated} title={workspacePath(workspace, file.id).join('/')} onClick={() => openFile(file.id)}><FormatIcon format={file.displayFormat} /><span className="tab-label">{file.name}</span>{file.id === activeFile?.id && editorStatus.modified && <span className="tab-dot" title="草稿已修改" />}</button>
+          <button className="workspace-tab-close" disabled={busy} aria-label={'关闭 ' + file.name} title="关闭文件" onClick={() => closeFile(file.id)}><X size={13} /></button>
+        </div>)}
         <div className="spacer" /><button className="icon-button tabs-action" aria-label="切换输出面板" title="切换输出面板" onClick={() => changeSettings({ showOutput: !settings.showOutput })}><PanelBottom size={16} /></button>
       </div>
       <div className="breadcrumbs">
-        <div className="breadcrumb-path"><span>{activeTab === 'reader' ? readerFolder : 'config'}</span><ChevronRight size={13} />{activeTab === 'reader' ? <FormatIcon format={settings.displayFormat} /> : <Braces size={13} className="yellow" />}<span className="breadcrumb-file">{activeTab === 'reader' ? readerFileName : activeTab + '.json'}</span>{activeTab === 'reader' && <><ChevronRight size={13} /><span className="breadcrumb-symbol">{currentSection ? 'section_' + String(sections.indexOf(currentSection) + 1).padStart(3, '0') : 'document'}</span></>}</div>
+        <div className="breadcrumb-path"><span>{readerFolder}</span>{activeFile && <><ChevronRight size={13} /><FormatIcon format={activeFormat} /><span className="breadcrumb-file">{readerFileName}</span>{boundBook && <><ChevronRight size={13} /><span className="breadcrumb-symbol">{currentSection ? 'section_' + String(sections.indexOf(currentSection) + 1).padStart(3, '0') : 'document'}</span></>}</>}</div>
         <span className="spacer" />
-        <FormatSelect compact value={settings.displayFormat} onChange={displayFormat => changeSettings({ displayFormat })} />
+        {activeFile && <FormatSelect compact value={activeFormat} onChange={displayFormat => changeSettings({ displayFormat })} />}
       </div>
-      <div className="editor-actions" role="group" aria-label="文档编辑操作">
+      {activeFile && <div className="editor-actions" role="group" aria-label="文档编辑操作">
         <span className="editor-mode-hint">{editorStatus.editing ? '编辑草稿 · Esc 返回阅读' : '双击正文可编辑'}</span>
         {editorStatus.modified && <span className="editor-modified" title="本次页面中的草稿已修改，原书不变">已修改</span>}
         <span className="spacer" />
+        <button className="icon-button" aria-label="导入文档到当前文件" title={boundBook ? '更换当前文件的文档' : '导入文档到当前文件'} disabled={busy || !hydrated} onClick={() => openImport(activeFile.id)}><Upload size={15} /></button>
         <button className="icon-button" aria-label="撤销" title={'撤销 (' + mod + ' Z)'} disabled={!editorStatus.canUndo} onClick={() => editor.current?.undo()}><Undo2 size={15} /></button>
         <button className="icon-button" aria-label="重做" title={'重做 (' + mod + ' ⇧ Z)'} disabled={!editorStatus.canRedo} onClick={() => editor.current?.redo()}><Redo2 size={15} /></button>
         <button className="editor-action-button" title="将当前草稿恢复为原始展示内容；此操作可以撤销" disabled={!editorStatus.modified} onClick={() => editor.current?.restoreOriginal()}><RotateCcw size={14} /><span>恢复原文</span></button>
         <button className={'editor-action-button editor-mode-button' + (editorStatus.editing ? ' active' : '')} title={editorStatus.editing ? '保留草稿并返回阅读 (Esc)' : '编辑当前展示文档的临时草稿'} onClick={() => editorStatus.editing ? editor.current?.stopEditing() : editor.current?.startEditing()}><Pencil size={14} /><span>{editorStatus.editing ? '返回阅读' : '编辑'}</span></button>
-      </div>
-      {activeTab === 'reader' && !editorStatus.editing && <FormatContextBar format={settings.displayFormat} />}
+      </div>}
+      {boundBook && !editorStatus.editing && <FormatContextBar format={activeFormat} />}
+      <div className={'workspace-editor-area' + (activeFile ? '' : ' workspace-no-file')}>
       <JsonEditor ref={editor} model={model} documentKey={documentKey} onEditorStatus={setEditorStatus} fontSize={settings.fontSize} colorTheme={settings.colorTheme} target={navigation} onPosition={onPosition} onBoundary={onBoundary} onReadingWindow={onReadingWindow} onReadingEnd={onReadingEnd} />
+      {!boundBook && !activeFile?.template && !editorStatus.editing && <div className="workspace-empty">
+        <FileJson size={36} /><strong>{activeFile ? activeFile.name : '工作区'}</strong>
+        <span>{activeFile ? '为这个文件导入一份文档，或双击编辑区开始编辑。' : '在左侧新建或打开文件，也可以直接导入文档。'}</span>
+        <button className="button primary" disabled={!hydrated || busy} onClick={() => openImport(activeFile?.id ?? null)}><Upload size={15} />导入文档</button>
+      </div>}
+      </div>
       {settings.showOutput && <section className="bottom-panel">
         <div className="panel-tabs"><button className={'panel-tab' + (panelTab === 'problems' ? ' active' : '')} onClick={() => setPanelTab('problems')}>问题{problems.length > 0 && <span className="problem-count">{problems.length}</span>}</button><button className={'panel-tab' + (panelTab === 'output' ? ' active' : '')} onClick={() => setPanelTab('output')}>输出</button><span className="spacer" /><span className="panel-source">Workbench</span><button className="icon-button" aria-label="清空输出" title="清空输出" onClick={() => setLogs([])}><Trash2 size={13} /></button><button className="icon-button" aria-label="关闭输出面板" onClick={() => changeSettings({ showOutput: false })}><X size={15} /></button></div>
         <div className="panel-body" role="log">{(panelTab === 'output' ? logs.slice(-4) : problems).map((entry, index) => <div className="log-line" key={index}><span className="log-time">{entry.time}</span><span className={'log-level' + (entry.warning ? ' log-warning' : '')}>{entry.warning ? '[warn]' : '[info]'}</span><span>{entry.message}</span></div>)}{panelTab === 'problems' && !problems.length && <div className="log-line muted">未检测到问题。</div>}</div>
@@ -584,23 +585,25 @@ export default function App() {
       <div className="status-group"><button className="status-item status-parking" title={parked ? '返回原定位 (F8)' : '定位到纯工作区域 (F8)'} aria-label={parked ? '返回阅读位置' : '定位纯工作区域'} onClick={toggleParking}><ShieldCheck size={13} /></button><PositionIndicator ref={positionIndicator} onLocate={openQuick} /><button className="status-item" onClick={() => setModal('settings')}>空格: 2</button><span className="status-item">UTF-8</span><span className="status-item">LF</span><span className="status-item status-language">{activeTab === 'reader' ? displayFormat.language : 'JSON'}</span><span className="status-item">{editorStatus.editing ? '编辑' : '阅读'}</span></div>
     </footer>
 
-    {modal === 'import' && <Modal title="导入本地文件" onClose={() => { if (!busy) setModal(null); }} footer={<><span className="muted import-footer-note"><ShieldCheck size={14} /> 文件仅在当前浏览器处理</span><span className="spacer" /><button className="button subtle" onClick={() => setModal(null)} disabled={busy}>完成</button></>}>
+    {modal === 'import' && <Modal title={importTarget ? '导入到 ' + importTarget.name : '导入本地文件'} onClose={() => { if (!busy) setModal(null); }} footer={<><span className="muted import-footer-note"><ShieldCheck size={14} /> 文件仅在当前浏览器处理</span><span className="spacer" /><button className="button subtle" onClick={() => setModal(null)} disabled={busy}>完成</button></>}>
       <div className="modal-content">
         <button className="import-zone" onClick={() => fileInput.current?.click()} disabled={busy} data-autofocus>
           {busy ? <Loader2 size={29} className="spin" /> : <Upload size={29} />}
           <strong>{busy ? '正在解析文件' : '选择文件，或拖放到这里'}</strong>
-          <span>{busy ? importMessage : '正文保持原样，自动识别可用章节'}</span>
+          <span>{busy ? importMessage : importTarget ? '文档将绑定到 ' + importTarget.name : '每份文档创建一个工作区文件，自动识别章节'}</span>
           {!busy && <div className="format-chips"><span className="format-chip">TXT</span><span className="format-chip">EPUB</span><span className="format-chip">PDF</span><span className="format-note">最大 100 MB / 文件</span></div>}
         </button>
         {busy && <div className="import-progress" aria-live="polite"><div className="progress-track"><div className="progress-bar" /></div><span>{importMessage}</span></div>}
         {importError && <div className="error-message" role="alert"><Info size={16} /><span style={{ whiteSpace: 'pre-line' }}>{importError}</span></div>}
         {importNotice && <div className="info-message" role="status"><Info size={16} /><span style={{ whiteSpace: 'pre-line' }}>{importNotice}</span></div>}
-        <p className="field-hint">PDF 支持提取已有文字；扫描版需先完成 OCR。书名只在此管理窗口显示，工作区使用文件别名，后缀随显示格式切换。</p>
-        <div className="library-heading"><span>本地文件</span><span className="muted">{books.length} 个</span></div>
-        {books.length ? <div className="library-list">{books.map(item => <div className="library-row" key={item.id}>
-          <FileJson size={22} className="muted" /><div className="library-detail"><div className="library-name">{item.name}</div><div className="library-meta">{item.format.toUpperCase()} · {formatSize(item.size)} · {item.chapters.length ? item.chapters.length + ' 个章节' : '无章节目录'}</div><AliasInput book={item} onSave={renameBook} disabled={busy} /></div>
-          <div className="library-actions">{pendingDelete === item.id ? <><button className="button danger" disabled={busy} onClick={() => void removeBook(item.id)}>移除副本</button><button className="button subtle" disabled={busy} onClick={() => setPendingDelete(null)}>取消</button></> : <><button className="button subtle" disabled={busy} onClick={() => openBook(item.id)}>打开</button><button className="icon-button" disabled={busy} aria-label={'移除 ' + item.name} onClick={() => setPendingDelete(item.id)}><Trash2 size={15} /></button></>}</div>
-        </div>)}</div> : <div className="library-empty"><Files size={21} /><span>还没有导入文件。当前工作区展示的是内置示例。</span></div>}
+        {importTarget?.bookId && <p className="field-hint">导入成功后替换此文件的阅读内容，从新文档开头开始；其他文件不受影响。</p>}
+        <p className="field-hint">PDF 支持提取已有文字；扫描版需先完成 OCR。真实书名只在此窗口显示，左侧使用你设置的文件名。</p>
+        <div className="library-heading"><span>已绑定文档</span><span className="muted">{libraryFiles.length} 个</span></div>
+        {libraryFiles.length ? <div className="library-list">{libraryFiles.map(({ file, source }) => <div className="library-row" key={file.id}>
+          <FileJson size={22} className="muted" /><div className="library-detail"><div className="library-name">{source.name}</div><div className="library-meta">{source.format.toUpperCase()} · {formatSize(source.size)} · {source.chapters.length ? source.chapters.length + ' 个章节' : '无章节目录'}</div><div className="library-path">{workspacePath(workspace, file.id).join(' / ')}</div></div>
+          <div className="library-actions"><button className="button subtle" disabled={busy} onClick={() => openFile(file.id)}>打开</button><button className="button subtle" disabled={busy} onClick={() => openImport(file.id)}>更换文档</button><button className="icon-button" disabled={busy} aria-label={'移除文件 ' + file.name} title="移除文件（可撤销）" onClick={() => deleteNode(file.id)}><Trash2 size={15} /></button></div>
+        </div>)}</div> : <div className="library-empty"><Files size={21} /><span>在左侧新建文件后，可以为每个文件导入文档。</span></div>}
+
       </div>
     </Modal>}
 
@@ -627,7 +630,7 @@ export default function App() {
         </>}
       >
         <ReaderSettingsPanel
-          settings={settings}
+          settings={{ ...settings, displayFormat: activeFormat }}
           onChange={changeSettings}
           onShortcutChange={update => setSettings(previous => ({ ...previous, ...update }))}
           onColorThemeChange={colorTheme => setSettings(previous => ({ ...previous, colorTheme }))}
@@ -638,7 +641,8 @@ export default function App() {
     )}
 
     {modal === 'help' && <Modal title="工作区使用说明" onClose={() => setModal(null)}>
-      <div className="modal-content"><p className="modal-description">导入本地文本后，可在编辑区右上角切换 JSON、Markdown、日志、Python、SQL、YAML、XML、HTML、数据集、Notebook、测试报告和接口调试视图。各格式共用原文片段与穿插节奏，全文不作改写；切换格式会保留章节和阅读位置。</p>
+      <div className="modal-content"><p className="modal-description">左侧资源管理器可新建文件和文件夹，支持嵌套目录。右键可重命名、删除或为文件导入文档；删除后可点资源管理器顶部「撤销删除」。关闭标签只关闭视图，不删除文件。文件树、导入文档与各自阅读进度会自动保存在当前浏览器。</p>
+        <p className="modal-description">导入本地文本后，可在编辑区右上角切换 JSON、Markdown、日志、Python、SQL、YAML、XML、HTML、数据集、Notebook、测试报告和接口调试视图。各格式共用原文片段与穿插节奏，全文不作改写；切换格式会保留章节和阅读位置。</p>
         <p className="modal-description">双击正文或点「编辑」即可输入、删除、粘贴。编辑时显示真实源码，Z / E 正常输入字母；按 Esc 返回原文阅读，再点「编辑」可继续草稿。工具栏支持撤销、重做和「恢复原文」，恢复也可撤销。草稿仅保留在本次页面中，不修改导入的书籍；刷新后清除。</p>
         <div className="shortcuts-grid help-shortcuts">
           {READING_SHORTCUTS.map(shortcut => (

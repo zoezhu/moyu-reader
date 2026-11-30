@@ -1,4 +1,4 @@
-import type { Book, Chapter, ReadingProgress, ReaderSettings } from '../types';
+import type { Book, Chapter, ReadingProgress, ReaderSettings, WorkspaceState } from '../types';
 import { DEFAULT_READING_KEYS, normalizeReadingKeys } from './reading-shortcut';
 import { isDisplayFormat } from './display-formats';
 import { normalizeColorTheme } from './color-theme';
@@ -10,10 +10,12 @@ let connection: Promise<IDBDatabase> | undefined;
 function database(): Promise<IDBDatabase> {
   if (!connection) {
     const pending = new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open(DB_NAME, 1);
+      const request = indexedDB.open(DB_NAME, 2);
       request.onupgradeneeded = () => {
-        request.result.createObjectStore('books', { keyPath: 'id' });
-        request.result.createObjectStore('progress', { keyPath: 'bookId' });
+        const db = request.result;
+        if (!db.objectStoreNames.contains('books')) db.createObjectStore('books', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('progress')) db.createObjectStore('progress', { keyPath: 'bookId' });
+        if (!db.objectStoreNames.contains('workspace')) db.createObjectStore('workspace', { keyPath: 'id' });
       };
       request.onsuccess = () => {
         const db = request.result;
@@ -106,6 +108,27 @@ export async function getProgress(bookId: string): Promise<ReadingProgress | und
   return { bookId, sourceOffset: value.sourceOffset, updatedAt: value.updatedAt };
 }
 export const saveProgress = (progress: ReadingProgress) => write('progress', progress);
+
+const WORKSPACE_ID = 'main';
+export async function getWorkspace(): Promise<unknown | undefined> {
+  const record = await read<unknown>('workspace', WORKSPACE_ID);
+  return isRecord(record) ? record.state : undefined;
+}
+
+export const saveWorkspace = (state: WorkspaceState) => write('workspace', { id: WORKSPACE_ID, state });
+
+/** A file binding and its imported text must become durable together. */
+export async function saveWorkspaceImport(state: WorkspaceState, book: Book): Promise<void> {
+  const db = await database();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(['books', 'workspace'], 'readwrite');
+    transaction.objectStore('books').put(book);
+    transaction.objectStore('workspace').put({ id: WORKSPACE_ID, state });
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error ?? new Error('导入保存已中断'));
+  });
+}
 
 export const defaultSettings: ReaderSettings = {
   colorTheme: 'cursor-dark',
