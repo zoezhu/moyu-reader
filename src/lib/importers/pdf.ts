@@ -1,5 +1,6 @@
 import type { Chapter } from '../../types';
 import { detectTextChapters, MAX_TEXT_CHARS, type ImportProgress, type ParsedBook } from '../importers';
+import { cleanPdfPages, extractPdfPage, type PdfTextPage } from './pdf-text';
 
 export async function parsePdf(bytes: Uint8Array, onProgress: ImportProgress): Promise<ParsedBook> {
   onProgress('正在加载本地 PDF 解析器…');
@@ -19,41 +20,37 @@ export async function parsePdf(bytes: Uint8Array, onProgress: ImportProgress): P
   try {
     document = await task.promise;
     if (document.numPages > 10_000) throw new Error('PDF 超过 10,000 页，请拆分后导入。');
-    let text = '';
-    const pageOffsets: number[] = [];
-    let emptyPages = 0;
+    const pages: PdfTextPage[] = [];
+    let extractedLength = 0;
     for (let number = 1; number <= document.numPages; number++) {
       onProgress(`正在提取 PDF 文字 ${number}/${document.numPages} 页…`);
       const page = await document.getPage(number);
-      const content = await page.getTextContent({ disableNormalization: true });
-      let pageText = '';
-      let previous: { right: number; baseline: number; height: number; hasEOL: boolean } | undefined;
-      for (const item of content.items) {
-        if (!('str' in item)) continue;
-        const x = item.transform[4];
-        const baseline = item.transform[5];
-        const height = Math.abs(item.height || item.transform[3] || 12);
-        if (previous && pageText && !pageText.endsWith('\n')) {
-          if (Math.abs(baseline - previous.baseline) > Math.max(height, previous.height) * 0.5) pageText += '\n';
-          else if (x - previous.right > Math.max(height, previous.height) * 0.2 && !/\s$/u.test(pageText) && !/^\s/u.test(item.str)) pageText += ' ';
-        }
-        pageText += item.str;
-        if (item.hasEOL && !pageText.endsWith('\n')) pageText += '\n';
-        previous = { right: x + item.width, baseline, height, hasEOL: item.hasEOL };
-      }
-      pageText = pageText.trim();
+      const content = await page.getTextContent({ disableNormalization: true, includeMarkedContent: true });
+      const extracted = extractPdfPage(content.items, page.getViewport({ scale: 1 }));
+      pages.push(extracted);
+      extractedLength += extracted.lines.reduce((length, line) => length + line.text.length + 1, 1);
+      page.cleanup();
+      if (extractedLength > MAX_TEXT_CHARS) throw new Error('PDF 提取出的文字过长，请拆分后导入。');
+      if (number % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    onProgress('正在整理 PDF 正文和目录…');
+    const cleaned = cleanPdfPages(pages);
+    let text = '';
+    const pageOffsets: number[] = [];
+    let emptyPages = 0;
+    // Bookmarks must use offsets in the cleaned text, including empty pages.
+    for (const pageText of cleaned.pageTexts) {
       if (text && pageText) text += '\n\n';
       pageOffsets.push(text.length);
       if (!pageText) emptyPages++;
       text += pageText;
-      page.cleanup();
-      if (text.length > MAX_TEXT_CHARS) throw new Error('PDF 提取出的文字过长，请拆分后导入。');
-      if (number % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
     }
-    if (!text.trim()) throw new Error('这个 PDF 没有可提取的文字，可能是扫描版。请先进行 OCR 文字识别，再导入识别后的 PDF 或 TXT。');
+    if (!text.trim()) throw new Error('这个 PDF 没有可提取的正文，可能是扫描版或只含水印文字。请先进行 OCR 文字识别，再导入识别后的 PDF 或 TXT。');
 
     const chapters: Chapter[] = [];
     const warnings: string[] = [];
+    if (cleaned.artifactChars) warnings.push('已忽略 PDF 标记的水印、页码等非正文文字。');
+    if (cleaned.removedMarginLines) warnings.push(`已过滤 ${cleaned.removedMarginLines} 行重复页眉页脚。`);
     type Outline = Awaited<ReturnType<typeof document.getOutline>>;
     let outline: Outline | null = null;
     try { outline = await document.getOutline(); }

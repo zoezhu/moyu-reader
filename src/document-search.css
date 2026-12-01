@@ -1,0 +1,22 @@
+.document-search { display: flex; align-items: center; flex-wrap: wrap; flex-shrink: 0; gap: 6px 8px; min-width: 0; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--widget-background); color: var(--foreground); font-size: 12px; }
+.document-search-scope { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; color: var(--muted); white-space: nowrap; }
+.document-search-field { display: flex; align-items: center; gap: 2px; flex: 1 1 190px; min-width: 120px; max-width: 460px; height: 28px; padding: 2px 3px; border: 1px solid var(--input-border); border-radius: 3px; background: var(--input-background); }
+.document-search-field:focus-within { border-color: var(--focus); }
+.document-search-field input { min-width: 0; width: 100%; flex: 1; height: 22px; padding: 1px 5px; border: 0; outline: none; background: transparent; color: var(--input-foreground); font: inherit; }
+.document-search-field input:focus-visible { outline: none; }
+.document-search-field input::placeholder { color: var(--muted); }
+.document-search-toggle { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; min-width: 24px; height: 22px; padding: 0 4px; border: 1px solid transparent; border-radius: 3px; color: var(--secondary-foreground); font-size: 12px; line-height: 1; }
+.document-search-whitespace { font-size: 10px; }
+.document-search-toggle:hover { background: var(--hover-background); }
+.document-search-toggle[aria-pressed="true"] { border-color: var(--focus); background: var(--active-background); color: var(--foreground); }
+.document-search-status { min-width: 54px; flex-shrink: 0; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.document-search-status.is-empty { color: var(--error-foreground); }
+.document-search-actions { display: flex; align-items: center; gap: 3px; flex-shrink: 0; margin-left: auto; }
+.document-search-button { display: inline-flex; align-items: center; justify-content: center; width: 25px; height: 26px; border-radius: 3px; color: var(--secondary-foreground); }
+.document-search-code { height: 26px; margin: 0 3px; padding: 0 6px; border-left: 1px solid var(--border); color: var(--muted); font-size: 11px; white-space: nowrap; }
+.document-search-button:hover:not(:disabled), .document-search-code:hover { background: var(--hover-background); color: var(--foreground); }
+.document-search-button:disabled { cursor: default; opacity: .35; }
+@media (max-width: 680px) {
+  .document-search { padding: 6px 9px; }
+  .document-search-field { max-width: none; }
+}

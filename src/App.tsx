@@ -8,6 +8,8 @@ import { ReaderSettingsPanel } from './ReaderSettingsPanel';
 import { FormatContextBar, FormatIcon, FormatSelect } from './DisplayFormatControls';
 import { WorkspaceExplorer } from './WorkspaceExplorer';
 import { useWorkspace } from './useWorkspace';
+import { DocumentSearchBar } from './DocumentSearchBar';
+import { useDocumentSearch } from './useDocumentSearch';
 import { closeWorkspaceFile, createWorkspaceNode, openWorkspaceFile, removeWorkspaceNode, renameWorkspaceNode, restoreLastWorkspaceDelete, workspacePath } from './lib/workspace';
 import { displayFileName, getDisplayFormat } from './lib/display-formats';
 import { chunkBook, buildDocument, findChunkAtOffset, getReadingSections } from './lib/document';
@@ -22,6 +24,12 @@ import type { Book, Chapter, DocumentModel, ReaderSettings, ReadingDirection, Te
 
 type ModalName = 'import' | 'settings' | 'quick' | 'help' | null;
 interface LogEntry { time: string; message: string; warning?: boolean }
+interface MoveOptions {
+  remember?: boolean;
+  alignTop?: boolean;
+  readingDirection?: ReadingDirection;
+  restoreTop?: boolean;
+}
 const WINDOW_SIZE = 24;
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 const mod = isMac ? '⌘' : 'Ctrl';
@@ -223,7 +231,7 @@ export default function App() {
   }, []);
   useEffect(() => () => { if (toastTimer.current) clearTimeout(toastTimer.current); }, []);
 
-  const moveTo = useCallback((offset: number, remember = true, alignTop = false, readingDirection: ReadingDirection = 1) => {
+  const moveTo = useCallback((offset: number, { remember = true, alignTop = false, readingDirection = 1, restoreTop = false }: MoveOptions = {}) => {
     // Explicit navigation wins over any earlier asynchronous bookmark read.
     restoreVersion.current++;
     readyBook.current = book.id;
@@ -240,13 +248,31 @@ export default function App() {
     if (index < readingModel.windowStart || index >= readingModel.windowEnd) setWindowStart(Math.max(0, index - (readingDirection < 0 ? 18 : 5)));
     sourceOffsetRef.current = offset;
     setSourceOffset(offset);
-    setNavigation({ key: sequence.current++, chunkIndex: index, sourceOffset: offset, mode: 'read', alignTop, readingDirection });
+    setNavigation({ key: sequence.current++, chunkIndex: index, sourceOffset: offset, mode: 'read', alignTop, readingDirection, restoreTop });
   }, [book.id, chunks, history, historyIndex, readingModel.windowStart, readingModel.windowEnd]);
+  const documentSearch = useDocumentSearch({
+    documentId: `${activeFile?.id}:${book.id}`, text: book.text, pdf: book.format === 'pdf',
+    enabled: !!boundBook && !editorStatus.editing && !parked, position: sourceOffset,
+    onNavigate: match => {
+      editor.current?.cancelReadingSteps();
+      moveTo(match.from, { remember: false, restoreTop: true });
+    },
+  });
+  const openFind = () => {
+    if (!boundBook || editorStatus.editing) { editor.current?.find(); return; }
+    editor.current?.cancelReadingSteps();
+    editor.current?.closeFind();
+    if (parked) { editor.current?.resume(); setParked(false); }
+    setMobileSidebarOpen(false);
+    documentSearch.open();
+  };
+  const closeFind = () => { documentSearch.close(); editor.current?.focus(); };
+  const searchCode = () => { documentSearch.close(); editor.current?.find(); };
   const goHistory = (direction: ReadingDirection) => {
     const next = historyIndex + direction;
     if (next < 0 || next >= history.length) return;
     setHistoryIndex(next);
-    moveTo(history[next], false);
+    moveTo(history[next], { remember: false });
   };
   const jumpChapter = useCallback((chapter: Chapter) => { setModal(null); setMobileSidebarOpen(false); moveTo(chapter.offset); }, [moveTo]);
   const nextContent = (direction: ReadingDirection) => {
@@ -286,6 +312,7 @@ export default function App() {
     setSettings(previous => ({ ...previous, ...normalized }));
   };
   const toggleParking = () => {
+    documentSearch.close();
     editor.current?.stopEditing();
     if (!boundBook) return;
     if (parked) {
@@ -294,6 +321,7 @@ export default function App() {
       setParked(false);
     }
     else if (editor.current?.park()) setParked(true);
+    editor.current?.focus();
   };
   const toggleSidebar = () => {
     if (windowWidth <= 680) {
@@ -301,10 +329,10 @@ export default function App() {
       setMobileSidebarOpen(previous => !previous);
     } else changeSettings({ showSidebar: !settings.showSidebar });
   };
-  const openQuick = useCallback(() => {
-    if (!sections.length) { editor.current?.find(); return; }
+  const openQuick = () => {
+    if (!sections.length) { openFind(); return; }
     setQuery(''); setQuickSelection(0); setModal('quick');
-  }, [sections]);
+  };
   const openImport = (fileId: string | null = null) => {
     if (!hydrated || busy) return;
     setImportTargetId(fileId); setImportError(''); setImportNotice(''); setModal('import');
@@ -330,24 +358,25 @@ export default function App() {
       return false;
     }
     setToast('');
-    moveTo(nextSection.offset, true, true, 1);
+    moveTo(nextSection.offset, { alignTop: true });
     return true;
   };
 
   keyboardHandler.current = (event: KeyboardEvent) => {
     if (modal || event.defaultPrevented || event.isComposing) return;
     const target = event.target;
+    // Parking also hides the full-text query and works from search inputs.
+    if (event.key === 'F8') {
+      event.preventDefault();
+      if (!event.repeat) toggleParking();
+      return;
+    }
     // Search and settings inputs keep their own keyboard behavior. The document
     // editor handles typing/history, while Escape and F8 can leave its draft.
     if (target instanceof Element && target.closest('input, textarea, select')) return;
     if (editorStatus.editing && event.key === 'Escape') {
       event.preventDefault();
       editor.current?.stopEditing();
-      return;
-    }
-    if (editorStatus.editing && event.key === 'F8') {
-      event.preventDefault();
-      toggleParking();
       return;
     }
     if (target instanceof Element && target.closest('[contenteditable="true"]')) return;
@@ -373,8 +402,8 @@ export default function App() {
       if (event.shiftKey) openQuick(); else openImport();
     } else if (command && event.key.toLowerCase() === 'f') {
       event.preventDefault();
-      editor.current?.find();
-    } else if (event.key === 'F8' || event.key === 'Escape') {
+      openFind();
+    } else if (event.key === 'Escape') {
       event.preventDefault();
       toggleParking();
     } else if (event.altKey && event.key === 'ArrowDown') {
@@ -497,7 +526,7 @@ export default function App() {
   };
   const onReadingWindow = (index: number, direction: ReadingDirection) => {
     if (activeTab !== 'reader' || index < rangeStart || index >= rangeEnd) return;
-    moveTo(chunks[index].start, false, true, direction);
+    moveTo(chunks[index].start, { remember: false, alignTop: true, readingDirection: direction });
   };
   const startSidebarResize = (event: React.PointerEvent<HTMLDivElement>) => {
     const start = event.clientX;
@@ -524,7 +553,7 @@ export default function App() {
     </header>
     <nav className="activitybar" aria-label="工作区导航">
       <button className={'activity-button' + (sidebarVisible ? ' active' : '')} title="资源管理器" aria-label="切换资源管理器" onClick={toggleSidebar}><Files size={22} /></button>
-      <button className="activity-button" title={'查找 ' + mod + ' F'} aria-label="查找文本" onClick={() => editor.current?.find()}><Search size={22} /></button>
+      <button className="activity-button" title={'查找 ' + mod + ' F'} aria-label="查找文本" onClick={openFind}><Search size={22} /></button>
       {sections.length > 0 && <button className="activity-button" title="转到符号" aria-label="定位章节" onClick={openQuick}><ListTree size={22} /></button>}
       <div className="activity-spacer" />
       <button className="activity-button" title="使用说明" aria-label="使用说明" onClick={() => setModal('help')}><CircleHelp size={21} /></button>
@@ -567,8 +596,14 @@ export default function App() {
         <button className={'editor-action-button editor-mode-button' + (editorStatus.editing ? ' active' : '')} title={editorStatus.editing ? '保留草稿并返回阅读 (Esc)' : '编辑当前展示文档的临时草稿'} onClick={() => editorStatus.editing ? editor.current?.stopEditing() : editor.current?.startEditing()}><Pencil size={14} /><span>{editorStatus.editing ? '返回阅读' : '编辑'}</span></button>
       </div>}
       {boundBook && !editorStatus.editing && <FormatContextBar format={activeFormat} />}
+      {documentSearch.isOpen && <DocumentSearchBar query={documentSearch.query} onQueryChange={documentSearch.setQuery}
+        caseSensitive={documentSearch.caseSensitive} onCaseSensitiveChange={documentSearch.setCaseSensitive}
+        ignoreWhitespace={documentSearch.ignoreWhitespace} onIgnoreWhitespaceChange={documentSearch.setIgnoreWhitespace}
+        total={documentSearch.total} activeIndex={documentSearch.activeIndex} truncated={documentSearch.truncated}
+        searching={documentSearch.searching} focusKey={documentSearch.focusKey}
+        onNext={documentSearch.next} onPrevious={documentSearch.previous} onClose={closeFind} onSearchCode={searchCode} />}
       <div className={'workspace-editor-area' + (activeFile ? '' : ' workspace-no-file')}>
-      <JsonEditor ref={editor} model={model} documentKey={documentKey} onEditorStatus={setEditorStatus} fontSize={settings.fontSize} colorTheme={settings.colorTheme} target={navigation} onPosition={onPosition} onBoundary={onBoundary} onReadingWindow={onReadingWindow} onReadingEnd={onReadingEnd} />
+      <JsonEditor ref={editor} model={model} documentKey={documentKey} onEditorStatus={setEditorStatus} fontSize={settings.fontSize} colorTheme={settings.colorTheme} target={navigation} searchMatch={documentSearch.match} onFind={boundBook ? openFind : undefined} onPosition={onPosition} onBoundary={onBoundary} onReadingWindow={onReadingWindow} onReadingEnd={onReadingEnd} />
       {!boundBook && !activeFile?.template && !editorStatus.editing && <div className="workspace-empty">
         <FileJson size={36} /><strong>{activeFile ? activeFile.name : '工作区'}</strong>
         <span>{activeFile ? '为这个文件导入一份文档，或双击编辑区开始编辑。' : '在左侧新建或打开文件，也可以直接导入文档。'}</span>
@@ -653,7 +688,7 @@ export default function App() {
           ))}
           <span>导入文件</span><span className="kbd">{mod} O</span>
           <span>搜索章节 / 转到符号</span><span className="kbd">{mod} ⇧ O</span>
-          <span>查找当前文档中的文本</span><span className="kbd">{mod} F</span>
+          <span>查找当前文档全文（编辑时查找代码）</span><span className="kbd">{mod} F</span>
           <span>退出编辑，返回阅读</span><span className="kbd">Esc</span>
           <span>撤销 / 重做编辑</span><span className="kbd">{mod} Z / {mod} ⇧ Z</span>
           <span>纯工作区域 / 返回原位置</span><span className="kbd">F8</span>

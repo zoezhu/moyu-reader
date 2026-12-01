@@ -1,6 +1,6 @@
 import { forwardRef, useImperativeHandle, useLayoutEffect, useRef } from 'react';
 import { Compartment, EditorState, Prec } from '@codemirror/state';
-import { EditorView, drawSelection, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from '@codemirror/view';
+import { Decoration, EditorView, drawSelection, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from '@codemirror/view';
 import { bracketMatching, foldEffect, foldedRanges, foldGutter, unfoldAll } from '@codemirror/language';
 import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory, redo, redoDepth, undo, undoDepth } from '@codemirror/commands';
 import { closeSearchPanel, openSearchPanel, search, searchKeymap } from '@codemirror/search';
@@ -10,6 +10,7 @@ import { editorLanguage, formatPresentation } from './lib/editor-language';
 import { readingWhitespace } from './lib/reading-whitespace';
 import { readingCharacters, type ReadingCharacter } from './lib/reading-characters';
 import type { ColorTheme, DocumentModel, ReadingDirection, ReadingSlot } from './types';
+import type { BookSearchMatch } from './lib/book-search';
 
 export interface EditorAnchor { chunkIndex: number; delta: number }
 export interface NavigationTarget {
@@ -27,6 +28,7 @@ export interface NavigationTarget {
 export interface JsonEditorHandle {
   focus: () => void;
   find: () => void;
+  closeFind: () => void;
   park: () => boolean;
   resume: () => void;
   anchor: () => EditorAnchor | null;
@@ -45,6 +47,8 @@ interface Props {
   fontSize: number;
   colorTheme: ColorTheme;
   target: NavigationTarget;
+  searchMatch?: BookSearchMatch | null;
+  onFind?: () => void;
   onPosition: (line: number, sourceOffset: number | null, column?: number) => void;
   onBoundary: (direction: ReadingDirection) => void;
   onReadingWindow: (chunkIndex: number, direction: ReadingDirection) => void;
@@ -72,6 +76,19 @@ interface AnchorScrollOptions {
 
 const READING_TOP_INSET = 5;
 
+function readingSearchHighlight(model: DocumentModel, match?: BookSearchMatch | null) {
+  const ranges = match ? model.slots.flatMap(slot => {
+    const from = Math.max(match.from, slot.sourceStart);
+    const to = Math.min(match.to, slot.sourceEnd);
+    if (from >= to) return [];
+    const literal = model.text.slice(slot.from, slot.to);
+    const start = slot.from + sourceOffsetToEncodedOffset(literal, from - slot.sourceStart, slot.encoding);
+    const end = slot.from + sourceOffsetToEncodedOffset(literal, to - slot.sourceStart, slot.encoding);
+    return start < end ? [Decoration.mark({ class: 'cm-searchMatch cm-searchMatch-selected cm-reading-search-match' }).range(start, end)] : [];
+  }) : [];
+  return EditorView.decorations.of(Decoration.set(ranges, true));
+}
+
 /** Adjacent response windows must stay inside the active chapter. */
 function adjacentWindowChunk(model: DocumentModel, direction: ReadingDirection): number | null {
   const index = direction > 0 ? model.windowEnd : model.windowStart - 1;
@@ -83,6 +100,7 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
   const view = useRef<EditorView | null>(null);
   const current = useRef(props);
   const compartment = useRef(new Compartment());
+  const searchHighlight = useRef(new Compartment());
   const suppressUntil = useRef(0);
   const parked = useRef(false);
   const parkingReturn = useRef<{
@@ -102,7 +120,6 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
   const navigationPending = useRef(false);
   const queuedReadingSteps = useRef<ReadingDirection[]>([]);
   const readingQueueFrame = useRef(0);
-  const movementMeasureKey = useRef({});
   const parkingMeasureKey = useRef({});
   const gutterMeasureKey = useRef({});
   const readingAlignment = useRef<{ model: DocumentModel; position: number; scrollTop: number } | null>(null);
@@ -386,58 +403,42 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
       selection: { anchor: Math.min(selection, editor.state.doc.length) },
       effects: EditorView.scrollIntoView(position, { y: 'start', yMargin: delta }),
     });
-    const align = (attempt: number) => {
+    const align = (attempt: number, stableFrames = 0) => {
       navigationFrame.current = requestAnimationFrame(() => {
         if (!validView(editor, token) || parked.current) return;
-        editor.requestMeasure({
-          key: movementMeasureKey.current,
-          read: () => {
-            if (!validView(editor, token) || parked.current) return null;
-            const previousTop = editor.scrollDOM.scrollTop;
-            if (alignGlyph) {
-              // Use the real target glyph: cursor coordinates can land on a
-              // widget or the other side of a soft wrap.
-              const glyph = editor.coordsForChar(position);
-              const coordinates = glyph ?? editor.coordsAtPos(position, 1);
-              if (coordinates) {
-                const visibleTop = editor.scrollDOM.getBoundingClientRect().top + editor.scrollDOM.clientTop * editor.scaleY;
-                return {
-                  top: previousTop + (coordinates.top - visibleTop) / editor.scaleY - delta - READING_TOP_INSET,
-                  previousTop,
-                  measured: !!glyph,
-                };
-              }
-            }
-            return {
-              top: editor.lineBlockAt(position).top + editor.documentPadding.top - delta,
-              previousTop,
-              measured: !alignGlyph,
-            };
-          },
-          write: result => {
-            if (!result || !validView(editor, token) || parked.current) return;
-            editor.scrollDOM.scrollTop = Math.max(0, result.top);
-            const moved = Math.abs(editor.scrollDOM.scrollTop - result.previousTop) > 0.75;
-            // Newly visible CodeMirror lines can change their measured heights
-            // after the first scroll. Keep the exact source character fixed and
-            // re-check in a later frame before advancing the queued key presses.
-            if (alignGlyph && attempt < 3 && (attempt === 0 || moved || !result.measured)) {
-              align(attempt + 1);
-              return;
-            }
-            if (rememberReadingAnchor && latestModel.current) {
-              readingAlignment.current = { model: latestModel.current, position, scrollTop: editor.scrollDOM.scrollTop };
-            }
-            navigationPending.current = false;
-            // Layout-reading APIs cannot be used in CodeMirror's write phase.
-            cancelAnimationFrame(afterMeasureFrame.current);
-            afterMeasureFrame.current = requestAnimationFrame(() => {
-              if (validView(editor, token) && !parked.current) {
-                scheduleReport();
-                scheduleQueuedReading();
-              }
-            });
-          },
+        // These APIs flush CodeMirror's pending height measurements first.
+        // Do not scroll in requestMeasure.write: CodeMirror applies its own
+        // scroll-anchor compensation afterwards, which can hide a PDF's first
+        // visual row when inline newline widgets change the measured height.
+        const glyph = alignGlyph ? editor.coordsForChar(position) : null;
+        const coordinates = alignGlyph ? glyph ?? editor.coordsAtPos(position, 1) : null;
+        const blockTop = coordinates ? null : editor.lineBlockAt(position).top + editor.documentPadding.top;
+        const previousTop = editor.scrollDOM.scrollTop;
+        const visibleTop = editor.scrollDOM.getBoundingClientRect().top + editor.scrollDOM.clientTop * editor.scaleY;
+        const targetTop = coordinates
+          ? previousTop + (coordinates.top - visibleTop) / editor.scaleY - delta - READING_TOP_INSET
+          : blockTop! - delta;
+        const scrollTop = Math.max(0, Math.min(targetTop, editor.scrollDOM.scrollHeight - editor.scrollDOM.clientHeight));
+        const measured = !alignGlyph || !!glyph;
+        const stable = measured && Math.abs(scrollTop - previousTop) <= 0.75;
+        const nextStableFrames = stable ? stableFrames + 1 : 0;
+        editor.scrollDOM.scrollTop = scrollTop;
+        // Confirm across two frames before consuming another queued press.
+        // The limit prevents a continuously resizing view from trapping input.
+        if (attempt < 11 && nextStableFrames < 2) {
+          align(attempt + 1, nextStableFrames);
+          return;
+        }
+        if (rememberReadingAnchor && latestModel.current) {
+          readingAlignment.current = { model: latestModel.current, position, scrollTop: editor.scrollDOM.scrollTop };
+        }
+        navigationPending.current = false;
+        cancelAnimationFrame(afterMeasureFrame.current);
+        afterMeasureFrame.current = requestAnimationFrame(() => {
+          if (validView(editor, token) && !parked.current) {
+            scheduleReport();
+            scheduleQueuedReading();
+          }
         });
       });
     };
@@ -534,9 +535,15 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
       // Splitting on LF alone keeps CRLF source offsets identical to the model.
       EditorState.lineSeparator.of('\n'),
       search({ top: true }),
+      Prec.highest(keymap.of([{ key: 'Mod-f', run: () => {
+        if (editing.current || !current.current.onFind) return false;
+        current.current.onFind();
+        return true;
+      } }])),
       ...(editable ? [history()] : []),
       keymap.of([...(editable ? [...historyKeymap, indentWithTab] : []), ...searchKeymap, ...defaultKeymap]),
       compartment.current.of(editorTheme(current.current.fontSize, current.current.colorTheme)),
+      searchHighlight.current.of(editable ? [] : readingSearchHighlight(model, current.current.searchMatch)),
       // Editable source must expose real escapes and CSV delimiters. Reading
       // decorations keep their offsets in the separate, untouched state.
       ...(editable ? [] : [readingWhitespace(model), formatPresentation(model)]),
@@ -610,7 +617,10 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
     editing.current = false;
     readingReturn.current = null;
     editor.setState(previous.state);
-    editor.dispatch({ effects: compartment.current.reconfigure(editorTheme(current.current.fontSize, current.current.colorTheme)) });
+    editor.dispatch({ effects: [
+      compartment.current.reconfigure(editorTheme(current.current.fontSize, current.current.colorTheme)),
+      searchHighlight.current.reconfigure(readingSearchHighlight(current.current.model, current.current.searchMatch)),
+    ] });
     const token = beginMovement();
     navigationPending.current = false;
     if (parked.current) maintainParking();
@@ -720,9 +730,17 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
     }
   }, [props.fontSize, props.colorTheme]);
 
+  useLayoutEffect(() => {
+    const editor = view.current;
+    if (editor && !editing.current) editor.dispatch({
+      effects: searchHighlight.current.reconfigure(readingSearchHighlight(props.model, props.searchMatch)),
+    });
+  }, [props.model, props.searchMatch?.from, props.searchMatch?.to]);
+
   useImperativeHandle(ref, () => ({
     focus: () => view.current?.focus(),
     find: () => { cancelReadingSteps(); if (view.current) openSearchPanel(view.current); },
+    closeFind: () => { if (view.current) closeSearchPanel(view.current); },
     anchor: getAnchor,
     moveReading,
     cancelReadingSteps,
