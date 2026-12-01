@@ -1,6 +1,8 @@
 export interface BookSearchOptions {
   caseSensitive: boolean;
   ignoreWhitespace: boolean;
+  /** Match PDF presentation glyphs without changing the original book text. */
+  normalizeCompatibility: boolean;
 }
 
 export interface BookSearchMatch { from: number; to: number }
@@ -22,8 +24,23 @@ function foldCase(text: string): string {
   return text.toLowerCase().replace(/\u03c2/gu, '\u03c3');
 }
 
+// PDF fonts can encode ordinary text as radicals, compatibility ideographs,
+// Latin ligatures or fullwidth ASCII. Fold only these presentation characters,
+// not whole strings: NFKC across adjacent code points could compose/contract
+// combining sequences and make source offsets ambiguous.
+const compatibilityGlyphs = /[\u2e80-\u2fdf\uf900-\ufaff\ufb00-\ufb06\uff01-\uff5e\u{2f800}-\u{2fa1f}]/gu;
+
+function foldCompatibility(text: string, onLengthChange?: () => void): string {
+  return text.replace(compatibilityGlyphs, point => {
+    const folded = point.normalize('NFKC');
+    if (folded.length !== point.length) onLengthChange?.();
+    return folded;
+  });
+}
+
 function normalizeQuery(text: string, options: Readonly<BookSearchOptions>): string {
-  const folded = options.caseSensitive ? text : foldCase(text);
+  const compatible = options.normalizeCompatibility ? foldCompatibility(text) : text;
+  const folded = options.caseSensitive ? compatible : foldCase(compatible);
   return options.ignoreWhitespace ? folded.replace(/\s+/gu, '') : folded;
 }
 
@@ -32,10 +49,15 @@ export function prepareBookSearch(source: string, options: Partial<BookSearchOpt
   const resolved: BookSearchOptions = {
     caseSensitive: options.caseSensitive ?? false,
     ignoreWhitespace: options.ignoreWhitespace ?? false,
+    normalizeCompatibility: options.normalizeCompatibility ?? false,
   };
-  const folded = resolved.caseSensitive ? source : foldCase(source);
+  let compatibilityChangesLength = false;
+  const compatible = resolved.normalizeCompatibility
+    ? foldCompatibility(source, () => { compatibilityChangesLength = true; }) : source;
+  const folded = resolved.caseSensitive ? compatible : foldCase(compatible);
   const normalized = resolved.ignoreWhitespace ? folded.replace(/\s+/gu, '') : folded;
-  if (folded.length === source.length && normalized.length === folded.length) {
+  const samePositions = !compatibilityChangesLength && folded.length === source.length;
+  if (samePositions && normalized.length === folded.length) {
     return { source, normalized, options: resolved, offsets: null };
   }
 
@@ -43,7 +65,7 @@ export function prepareBookSearch(source: string, options: Partial<BookSearchOpt
   // objects, and ordinary case-insensitive searches need no mapping at all.
   const offsets = new Uint32Array(normalized.length);
   let output = 0;
-  if (folded.length === source.length) {
+  if (samePositions) {
     // The common PDF path: remove whitespace runs, copying positions in tight
     // loops instead of invoking Unicode case conversion for every character.
     let sourceStart = 0;
@@ -54,16 +76,13 @@ export function prepareBookSearch(source: string, options: Partial<BookSearchOpt
     }
     for (let position = sourceStart; position < source.length; position++) offsets[output++] = position;
   } else {
-    // Some case mappings expand, e.g. U+0130 becomes i + combining dot. All
-    // units of an expansion still point to the single original source glyph.
-    const whitespace = /\s/u;
+    // Expansions (İ, ﬁ) and contractions (supplementary compatibility glyphs)
+    // point back to the whole original glyph, even if total lengths cancel out.
     for (let position = 0; position < source.length;) {
       const point = String.fromCodePoint(source.codePointAt(position)!);
-      const lowered = foldCase(point);
-      if (!resolved.ignoreWhitespace || !whitespace.test(point)) {
-        for (let unit = 0; unit < lowered.length; unit++) {
-          offsets[output++] = position + (lowered.length === point.length ? unit : 0);
-        }
+      const transformed = normalizeQuery(point, resolved);
+      for (let unit = 0; unit < transformed.length; unit++) {
+        offsets[output++] = position + (transformed.length === point.length ? unit : 0);
       }
       position += point.length;
     }

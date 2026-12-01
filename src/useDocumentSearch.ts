@@ -37,8 +37,9 @@ export function useDocumentSearch({ documentId, text, pdf, enabled, position, on
     let index: ReturnType<typeof prepareBookSearch> | undefined;
     return () => index ??= prepareBookSearch(text, {
       caseSensitive: state.caseSensitive, ignoreWhitespace: state.ignoreWhitespace,
+      normalizeCompatibility: pdf,
     });
-  }, [documentId, text, state.caseSensitive, state.ignoreWhitespace]);
+  }, [documentId, text, pdf, state.caseSensitive, state.ignoreWhitespace]);
   const result = useMemo(() => {
     const hasQuery = state.ignoreWhitespace ? /\S/u.test(deferredQuery) : deferredQuery.length > 0;
     return isOpen && hasQuery ? searchBook(getIndex(), deferredQuery) : EMPTY_RESULTS;
