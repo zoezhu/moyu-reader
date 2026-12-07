@@ -18,9 +18,11 @@ import { getProgress, readSettings, saveProgress, writeActiveBook, writeSettings
 import { READING_SHORTCUTS, getReadingDirection, readingKeyLabel } from './lib/reading-shortcut';
 import { applyColorTheme } from './lib/color-theme';
 import { normalizeBodyLength, normalizeWorkInterval } from './lib/reading-rhythm';
+import { getReadingProgress, prepareReadingProgress } from './lib/reading-progress';
+import { mergeReadingProgress, resolveChapterOffset } from './lib/chapter-bookmarks';
 import { demoBook } from './data/demo';
 import templateData from './data/config-template.json';
-import type { Book, Chapter, DocumentModel, ReaderSettings, ReadingDirection, TextChunk, WorkspaceFileNode } from './types';
+import type { Book, DocumentModel, ReaderSettings, ReadingDirection, ReadingProgress, ReadingSection, TextChunk, WorkspaceFileNode } from './types';
 
 type ModalName = 'import' | 'settings' | 'quick' | 'help' | null;
 interface LogEntry { time: string; message: string; warning?: boolean }
@@ -67,6 +69,8 @@ export default function App() {
   const fileInput = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
   const sourceOffsetRef = useRef(0);
+  const progressCache = useRef(new Map<string, ReadingProgress>());
+  const progressLoads = useRef(new Map<string, Promise<void>>());
   const readyBook = useRef('');
   const restoreVersion = useRef(0);
   const sequence = useRef(1);
@@ -102,6 +106,8 @@ export default function App() {
   const boundBook = allBooks.find(item => item.id === activeFile?.bookId);
   const emptyBook = useMemo<Book>(() => ({ id: `empty:${activeFile?.id ?? 'workspace'}`, name: '', alias: '', format: 'txt', text: '', chapters: [], importedAt: 0, size: 0, warnings: [] }), [activeFile?.id]);
   const book = boundBook ?? emptyBook;
+  const activeBookId = useRef(book.id);
+  activeBookId.current = book.id;
   const activeTab = boundBook ? 'reader' : activeFile?.template ?? 'reader';
   const displayFormat = getDisplayFormat(activeFormat);
   const readerFileName = activeFile?.name ?? 'Workspace';
@@ -114,6 +120,8 @@ export default function App() {
   const chunksRef = useRef(chunks);
   chunksRef.current = chunks;
   const sections = useMemo(() => getReadingSections(book, chunks), [book, chunks]);
+  const sectionsRef = useRef(sections);
+  sectionsRef.current = sections;
   // Only explicit navigation chooses a section. Scroll reports update the
   // bookmark, never the chapter that is allowed into this document.
   const currentSection = useMemo(() => sections.find(section => navigation.chunkIndex >= section.startChunk && navigation.chunkIndex < section.endChunk) ?? sections[0], [sections, navigation.chunkIndex]);
@@ -121,6 +129,11 @@ export default function App() {
   const rangeEnd = currentSection?.endChunk ?? chunks.length;
   const sourceStart = currentSection?.offset ?? 0;
   const sourceEnd = currentSection?.endOffset ?? book.text.length;
+  const progressIndex = useMemo(() => prepareReadingProgress(chunks, rangeStart, rangeEnd), [chunks, rangeStart, rangeEnd]);
+  const progress = getReadingProgress(progressIndex, sourceOffset);
+  // Keep 100% reserved for the end, even when a long section is almost done.
+  const progressLabel = `${Math.floor(progress * 10) / 10}%`;
+  const progressDescription = `${currentSection ? '当前章节' : '全文'}进度：${progressLabel}`;
   const desiredGap = Math.max(
     40,
     Math.ceil(Math.max(300, windowHeight - 150) / (settings.fontSize * 1.65) * 1.15) + 6,
@@ -147,10 +160,45 @@ export default function App() {
   }, [chapterItems, query]);
   const sidebarVisible = settings.showSidebar && (windowWidth > 680 || mobileSidebarOpen);
 
-  const persistProgress = useCallback((bookId: string, offset: number) => {
-    if (bookId.startsWith('empty:')) return Promise.resolve();
-    return saveProgress({ bookId, sourceOffset: offset, updatedAt: Date.now() });
+  const rememberProgress = useCallback((bookId: string, offset: number, section?: ReadingSection) => {
+    if (bookId.startsWith('empty:')) return;
+    const progress = progressCache.current.get(bookId) ?? {
+      bookId, sourceOffset: offset, updatedAt: Date.now(), chapterOffsets: {},
+    };
+    progress.sourceOffset = offset;
+    progress.updatedAt = Date.now();
+    if (section && offset >= section.offset && offset < section.endOffset) {
+      // Update synchronously: a second chapter click may precede the save timer.
+      Object.defineProperty(progress.chapterOffsets ??= {}, section.id, {
+        value: offset, enumerable: true, configurable: true, writable: true,
+      });
+    }
+    progressCache.current.set(bookId, progress);
   }, []);
+  const loadBookProgress = useCallback((bookId: string, bookSections: readonly ReadingSection[]) => {
+    let pending = progressLoads.current.get(bookId);
+    if (!pending) {
+      pending = getProgress(bookId).then(saved => {
+        // Migrate the last global bookmark, including when navigation wins the
+        // race with the initial read. New in-session positions always win.
+        const progress = mergeReadingProgress(saved, progressCache.current.get(bookId), bookSections);
+        if (progress) progressCache.current.set(bookId, progress);
+      }).catch(error => {
+        progressLoads.current.delete(bookId);
+        throw error;
+      });
+      progressLoads.current.set(bookId, pending);
+    }
+    return pending;
+  }, []);
+  const persistProgress = useCallback(async (bookId: string, bookSections: readonly ReadingSection[]) => {
+    if (bookId.startsWith('empty:')) return;
+    await loadBookProgress(bookId, bookSections);
+    const progress = progressCache.current.get(bookId);
+    // Snapshot after loading; a delayed save must never overwrite a newer
+    // navigation or borrow another book's current position.
+    if (progress) await saveProgress({ ...progress, chapterOffsets: { ...progress.chapterOffsets } });
+  }, [loadBookProgress]);
 
   useLayoutEffect(() => {
     editor.current?.cancelReadingSteps();
@@ -162,12 +210,14 @@ export default function App() {
     const version = ++restoreVersion.current;
     const alreadyPositioned = readyBook.current === book.id;
     const currentOffset = sourceOffsetRef.current;
+    const bookSections = sectionsRef.current;
     readyBook.current = '';
     setParked(false);
     const restore = (offset: number) => {
       if (!alive || restoreVersion.current !== version) return;
       const bounded = Math.max(0, Math.min(offset, Math.max(0, book.text.length - 1)));
       const index = Math.max(0, findChunkAtOffset(chunksRef.current, bounded));
+      rememberProgress(book.id, bounded, sectionsRef.current.find(section => index >= section.startChunk && index < section.endChunk));
       sourceOffsetRef.current = bounded;
       setSourceOffset(bounded);
       setWindowStart(Math.max(0, index - 5));
@@ -179,24 +229,26 @@ export default function App() {
     };
     if (!boundBook) restore(0);
     else if (alreadyPositioned) restore(currentOffset);
-    else getProgress(book.id).then(progress => restore(progress?.sourceOffset ?? 0)).catch(() => restore(0));
+    else loadBookProgress(book.id, bookSections)
+      .then(() => restore(progressCache.current.get(book.id)?.sourceOffset ?? 0))
+      .catch(() => restore(progressCache.current.get(book.id)?.sourceOffset ?? 0));
     return () => {
       alive = false;
       if (readyBook.current === book.id) {
-        void persistProgress(book.id, sourceOffsetRef.current).catch(() => {});
+        void persistProgress(book.id, bookSections).catch(() => {});
       }
     };
-  }, [book.id, book.text, book.chapters, hydrated, persistProgress]);
+  }, [book.id, book.text, book.chapters, hydrated, persistProgress, loadBookProgress, rememberProgress]);
 
   useEffect(() => {
     if (readyBook.current !== book.id) return;
     const pending = setTimeout(() => {
-      persistProgress(book.id, sourceOffset).catch(() => {
+      persistProgress(book.id, sections).catch(() => {
         if (!saveFailureShown.current) { saveFailureShown.current = true; log('Position could not be saved locally', true); }
       });
     }, 450);
     return () => clearTimeout(pending);
-  }, [book.id, sourceOffset, log, persistProgress]);
+  }, [book.id, sourceOffset, sections, log, persistProgress]);
 
   useEffect(() => {
     // Also applies the layout migration when the development page hot-reloads.
@@ -210,7 +262,7 @@ export default function App() {
   useLayoutEffect(() => { applyColorTheme(settings.colorTheme); }, [settings.colorTheme]);
   useEffect(() => {
     const flush = () => {
-      if (readyBook.current === book.id) void persistProgress(book.id, sourceOffsetRef.current).catch(() => {});
+      if (readyBook.current === book.id) void persistProgress(book.id, sections).catch(() => {});
     };
     const visibility = () => { if (document.visibilityState === 'hidden') flush(); };
     window.addEventListener('pagehide', flush);
@@ -219,7 +271,7 @@ export default function App() {
       window.removeEventListener('pagehide', flush);
       document.removeEventListener('visibilitychange', visibility);
     };
-  }, [book.id, persistProgress]);
+  }, [book.id, sections, persistProgress]);
   useEffect(() => {
     const resize = () => {
       const anchor = parkedRef.current ? null : editor.current?.anchor();
@@ -233,11 +285,14 @@ export default function App() {
   useEffect(() => () => { if (toastTimer.current) clearTimeout(toastTimer.current); }, []);
 
   const moveTo = useCallback((offset: number, { remember = true, alignTop = false, readingDirection = 1, restoreTop = false }: MoveOptions = {}) => {
+    if (readyBook.current === book.id) rememberProgress(book.id, sourceOffsetRef.current, currentSection);
+    if (boundBook) void loadBookProgress(book.id, sections).catch(() => {});
     // Explicit navigation wins over any earlier asynchronous bookmark read.
     restoreVersion.current++;
     readyBook.current = book.id;
     writeActiveBook(book.id);
     const index = Math.max(0, findChunkAtOffset(chunks, offset));
+    rememberProgress(book.id, offset, sections.find(section => index >= section.startChunk && index < section.endChunk));
     if (remember) {
       const previous = history.slice(0, historyIndex + 1);
       if (previous.at(-1) !== sourceOffsetRef.current) previous.push(sourceOffsetRef.current);
@@ -250,7 +305,9 @@ export default function App() {
     sourceOffsetRef.current = offset;
     setSourceOffset(offset);
     setNavigation({ key: sequence.current++, chunkIndex: index, sourceOffset: offset, mode: 'read', alignTop, readingDirection, restoreTop });
-  }, [book.id, chunks, history, historyIndex, readingModel.windowStart, readingModel.windowEnd]);
+  }, [book.id, boundBook, chunks, currentSection, sections, history, historyIndex, readingModel.windowStart, readingModel.windowEnd, loadBookProgress, rememberProgress]);
+  const moveToRef = useRef(moveTo);
+  moveToRef.current = moveTo;
   const documentSearch = useDocumentSearch({
     documentId: `${activeFile?.id}:${book.id}`, text: book.text, pdf: book.format === 'pdf',
     hideMetadata: settings.hideMetadata,
@@ -276,7 +333,18 @@ export default function App() {
     setHistoryIndex(next);
     moveTo(history[next], { remember: false });
   };
-  const jumpChapter = useCallback((chapter: Chapter) => { setModal(null); setMobileSidebarOpen(false); moveTo(chapter.offset); }, [moveTo]);
+  const jumpChapter = useCallback(async (chapter: ReadingSection) => {
+    setModal(null);
+    setMobileSidebarOpen(false);
+    editor.current?.cancelReadingSteps();
+    if (readyBook.current === book.id) rememberProgress(book.id, sourceOffsetRef.current, currentSection);
+    const version = ++restoreVersion.current;
+    try { await loadBookProgress(book.id, sections); } catch { /* Session bookmarks still work without storage. */ }
+    if (restoreVersion.current !== version || activeBookId.current !== book.id) return;
+    const section = sectionsRef.current.find(item => item.id === chapter.id);
+    // Settings may repartition the book while the initial bookmark read awaits.
+    if (section) moveToRef.current(resolveChapterOffset(section, chunksRef.current, progressCache.current.get(book.id)?.chapterOffsets ?? {}), { restoreTop: true });
+  }, [book.id, currentSection, sections, loadBookProgress, rememberProgress]);
   const nextContent = (direction: ReadingDirection) => {
     if (!chunks.length) return;
     const next = Math.max(rangeStart, Math.min(rangeEnd - 1, currentChunk + direction));
@@ -350,6 +418,14 @@ export default function App() {
     if (direction < 0) {
       notify(currentSection ? '已到当前章节开头，可从大纲选择上一章' : '已到文件开头');
       return false;
+    }
+    const lastChunk = chunks[rangeEnd - 1];
+    if (lastChunk) {
+      // A forward press beyond the last paragraph reaches the section's end.
+      // Keep the saved offset inside the section so reopening stays here.
+      sourceOffsetRef.current = lastChunk.end - 1;
+      rememberProgress(book.id, lastChunk.end - 1, currentSection);
+      setSourceOffset(lastChunk.end - 1);
     }
     const nextSection = currentSection ? sections[sections.indexOf(currentSection) + 1] : undefined;
     if (!nextSection) {
@@ -515,9 +591,10 @@ export default function App() {
       // Keep the bookmark inside this section so reopening cannot enter the next.
       const bounded = Math.max(sourceStart, Math.min(offset, Math.max(sourceStart, sourceEnd - 1)));
       sourceOffsetRef.current = bounded;
+      rememberProgress(book.id, bounded, currentSection);
       setSourceOffset(previous => previous === bounded ? previous : bounded);
     }
-  }, [book.id, sourceStart, sourceEnd]);
+  }, [book.id, sourceStart, sourceEnd, currentSection, rememberProgress]);
   const onBoundary = (direction: ReadingDirection) => {
     if (activeTab !== 'reader') return;
     const nextChunk = direction > 0 ? readingModel.windowEnd : readingModel.windowStart - 1;
@@ -619,8 +696,13 @@ export default function App() {
       </section>}
     </main>
     <footer className="statusbar">
-      <div className="status-group"><span className="status-local"><Braces size={13} /></span><span className="status-item">本地工作区</span><span className="status-item"><Check size={12} />就绪</span></div>
-      <div className="status-group"><button className="status-item status-parking" title={parked ? '返回原定位 (F8)' : '定位到纯工作区域 (F8)'} aria-label={parked ? '返回阅读位置' : '定位纯工作区域'} onClick={toggleParking}><ShieldCheck size={13} /></button><PositionIndicator ref={positionIndicator} onLocate={openQuick} /><button className="status-item" onClick={() => setModal('settings')}>空格: 2</button><span className="status-item">UTF-8</span><span className="status-item">LF</span><span className="status-item status-language">{activeTab === 'reader' ? displayFormat.language : 'JSON'}</span><span className="status-item">{editorStatus.editing ? '编辑' : '阅读'}</span></div>
+      <div className="status-group"><span className="status-local"><Braces size={13} /></span><span className="status-item">本地工作区</span><span className="status-item status-ready"><Check size={12} />就绪</span></div>
+      <div className="status-group">
+        <button className="status-item status-parking" title={parked ? '返回原定位 (F8)' : '定位到纯工作区域 (F8)'} aria-label={parked ? '返回阅读位置' : '定位纯工作区域'} onClick={toggleParking}><ShieldCheck size={13} /></button>
+        <PositionIndicator ref={positionIndicator} onLocate={openQuick} />
+        {boundBook && !parked && !editorStatus.editing && <span className="status-item status-progress" role="meter" aria-label={currentSection ? '当前章节进度' : '全文进度'} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.floor(progress * 10) / 10} aria-valuetext={progressDescription} title={progressDescription}>{progressLabel}</span>}
+        <button className="status-item" onClick={() => setModal('settings')}>空格: 2</button><span className="status-item">UTF-8</span><span className="status-item">LF</span><span className="status-item status-language">{activeTab === 'reader' ? displayFormat.language : 'JSON'}</span><span className="status-item">{editorStatus.editing ? '编辑' : '阅读'}</span>
+      </div>
     </footer>
 
     {modal === 'import' && <Modal title={importTarget ? '导入到 ' + importTarget.name : '导入本地文件'} onClose={() => { if (!busy) setModal(null); }} footer={<><span className="muted import-footer-note"><ShieldCheck size={14} /> 文件仅在当前浏览器处理</span><span className="spacer" /><button className="button subtle" onClick={() => setModal(null)} disabled={busy}>完成</button></>}>

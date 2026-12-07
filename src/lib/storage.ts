@@ -3,6 +3,7 @@ import { DEFAULT_READING_KEYS, normalizeReadingKeys } from './reading-shortcut';
 import { isDisplayFormat } from './display-formats';
 import { normalizeColorTheme } from './color-theme';
 import { DEFAULT_BODY_LENGTH, DEFAULT_WORK_INTERVAL, normalizeBodyLength, normalizeWorkInterval } from './reading-rhythm';
+import { normalizeChapterOffsets } from './chapter-bookmarks';
 
 const DB_NAME = 'json-workbench-local';
 let connection: Promise<IDBDatabase> | undefined;
@@ -105,7 +106,8 @@ export async function getProgress(bookId: string): Promise<ReadingProgress | und
   if (!isRecord(value) || value.bookId !== bookId
     || !nonnegativeNumber(value.sourceOffset) || !Number.isInteger(value.sourceOffset)
     || !nonnegativeNumber(value.updatedAt)) return undefined;
-  return { bookId, sourceOffset: value.sourceOffset, updatedAt: value.updatedAt };
+  return { bookId, sourceOffset: value.sourceOffset, updatedAt: value.updatedAt,
+    chapterOffsets: normalizeChapterOffsets(value.chapterOffsets) };
 }
 export const saveProgress = (progress: ReadingProgress) => write('progress', progress);
 

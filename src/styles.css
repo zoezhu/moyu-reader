@@ -237,6 +237,7 @@ svg { flex-shrink: 0; vertical-align: middle; }
 .statusbar { grid-row: 3; grid-column: 1 / -1; display: flex; justify-content: space-between; align-items: stretch; padding: 0 8px; background: var(--status-background); border-top: 1px solid var(--border); user-select: none; overflow: hidden; font-size: 11px; color: var(--status-foreground); }
 .status-group { display: flex; align-items: center; gap: 5px; min-width: 0; white-space: nowrap; }
 .status-item { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 100%; padding: 0 6px; white-space: nowrap; }
+.status-progress { min-width: 6ch; flex-shrink: 0; font-variant-numeric: tabular-nums; }
 button.status-item:hover { background: var(--status-hover-background); color: var(--foreground); }
 .status-item.accent { color: var(--color-green); }
 .status-item.parked { color: var(--color-yellow); }
@@ -482,7 +483,7 @@ button.toggle[aria-checked="true"]::after, button.toggle.checked::after, .toggle
   .format-context { padding: 6px 12px; gap: 5px 12px; }
   .file-tab { padding: 0 10px; max-width: 240px; }
   .bottom-panel { height: 102px; }
-  .status-group:last-child .status-item:not(.status-parking):nth-last-child(n+4) { display: none; }
+  .status-group:last-child .status-item:not(.status-parking):not(.status-progress):nth-last-child(n+4) { display: none; }
   .modal-backdrop { padding: 16px; }
   .modal { max-height: calc(100dvh - 32px); }
   .modal-header { padding: 15px 17px; }
@@ -500,7 +501,8 @@ button.toggle[aria-checked="true"]::after, button.toggle.checked::after, .toggle
   .brand-mark { display: none; }
   .import-button { font-size: 11px; gap: 5px; }
   .titlebar .icon-button { width: 23px; }
-  .status-group:last-child .status-item:not(.status-parking):nth-last-child(n+3) { display: none; }
+  .status-group:last-child .status-item:not(.status-parking):not(.status-progress):nth-last-child(n+3) { display: none; }
+  .status-ready { display: none; }
   .modal-backdrop { padding: 10px; }
   .modal { max-height: calc(100dvh - 20px); }
   .settings-row { gap: 15px; }

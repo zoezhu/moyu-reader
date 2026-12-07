@@ -68,6 +68,8 @@ export interface WorkspaceState {
 export interface ReadingProgress {
   bookId: string;
   sourceOffset: number;
+  /** Last source position in each visited chapter; absent in older records. */
+  chapterOffsets?: Record<string, number>;
   updatedAt: number;
 }
 

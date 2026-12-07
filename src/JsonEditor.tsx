@@ -336,6 +336,8 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
     const { model, onPosition, onBoundary } = current.current;
     const scroll = editor.scrollDOM;
     const { top, bottom } = viewport(editor);
+    const lastSlot = model.slots.at(-1);
+    const passedLastReadingSlot = !lastSlot || slotBounds(editor, lastSlot).bottom <= top;
     const topLine = editor.state.doc.lineAt(editor.lineBlockAtHeight(Math.max(0, top)).from).number;
     let visibleOffset: number | null = null;
     if (!parked.current && !navigationPending.current) {
@@ -360,14 +362,24 @@ export const JsonEditor = forwardRef<JsonEditorHandle, Props>(function JsonEdito
           if (visibleOffset !== null) break;
         }
       }
+      // Passing the final visible paragraph completes this section, even when
+      // its last visual row starts before the final character of the source.
+      if (visibleOffset === null && lastSlot && passedLastReadingSlot
+        && model.windowEnd === (model.rangeEnd ?? model.totalChunks)) {
+        let folded = false;
+        foldedRanges(editor.state).between(lastSlot.from, lastSlot.to, () => { folded = true; });
+        if (!folded) visibleOffset = lastSlot.sourceEnd;
+      }
+      const endPrompt = chapterEndPrompt.current;
+      if (lastSlot && endPrompt?.model === model && Math.abs(scroll.scrollTop - endPrompt.scrollTop) <= 1) {
+        visibleOffset = lastSlot.sourceEnd;
+      }
     }
     onPosition(topLine, visibleOffset);
     if (parked.current) { maintainParking(); return; }
     if (navigationPending.current) return;
     if (scroll.scrollHeight <= scroll.clientHeight + 8) return;
     // Chapter-scoped documents may only load another window within that chapter.
-    const lastSlot = model.slots.at(-1);
-    const passedLastReadingSlot = !lastSlot || slotBounds(editor, lastSlot).bottom <= top;
     const forward = passedLastReadingSlot && scroll.scrollTop + scroll.clientHeight > scroll.scrollHeight - 650
       && model.windowEnd < (model.rangeEnd ?? model.totalChunks);
     const firstSlot = model.slots[0];
