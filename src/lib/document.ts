@@ -2,6 +2,7 @@ import templateData from '../data/config-template.json';
 import type { Book, Chapter, DisplayFormat, DocumentModel, ParkingZone, ReadingSection, ReadingSlot, TextChunk } from '../types';
 import { formatDocument } from './format-document';
 import { DEFAULT_BODY_LENGTH, normalizeBodyLength, normalizeWorkInterval, WORK_INTERVAL_RANGE } from './reading-rhythm';
+import { findReadingMetadataRanges } from './reading-metadata';
 
 type JsonObject = Record<string, unknown>;
 interface Configuration extends JsonObject {
@@ -52,8 +53,8 @@ function orderedChapters(book: Book): Chapter[] {
   return ordered.filter((chapter, index) => index === 0 || chapter.offset !== ordered[index - 1].offset);
 }
 
-/** Slice without deleting, normalising or rewriting even one source character. Offsets are UTF-16 offsets. */
-export function chunkBook(book: Book, bodyLength = DEFAULT_BODY_LENGTH): TextChunk[] {
+/** Skip bylines while keeping each visible slice and its original UTF-16 offsets intact. */
+export function chunkBook(book: Book, bodyLength = DEFAULT_BODY_LENGTH, hideMetadata = true): TextChunk[] {
   const text = book.text;
   if (!text.length) return [];
   const length = normalizeBodyLength(bodyLength);
@@ -62,13 +63,18 @@ export function chunkBook(book: Book, bodyLength = DEFAULT_BODY_LENGTH): TextChu
   const hardLimit = Math.ceil(length * 1.5);
   const seed = hashBook(book.id);
   const chapters = orderedChapters(book);
-  const boundaries = [...new Set([0, ...chapters.map((chapter) => chapter.offset), text.length])].sort((a, b) => a - b);
+  const hidden = hideMetadata ? findReadingMetadataRanges(text) : [];
+  const boundaries = [...new Set([0, ...chapters.map((chapter) => chapter.offset),
+    ...hidden.flatMap(range => [range.from, range.to]), text.length])].sort((a, b) => a - b);
   const chunks: TextChunk[] = [];
   let chapterCursor = -1;
+  let hiddenCursor = 0;
 
   for (let region = 0; region < boundaries.length - 1; region++) {
     let start = boundaries[region];
     const regionEnd = boundaries[region + 1];
+    while (hiddenCursor < hidden.length && hidden[hiddenCursor].to <= start) hiddenCursor++;
+    if (hiddenCursor < hidden.length && hidden[hiddenCursor].from <= start) continue;
     while (start < regionEnd) {
       while (chapterCursor + 1 < chapters.length && chapters[chapterCursor + 1].offset <= start) chapterCursor++;
       const target = minimumTarget + plannedValue(seed, chunks.length, 0x54e1729b) % (maximumTarget - minimumTarget + 1);
@@ -161,15 +167,19 @@ export function getReadingSections(book: Book, chunks: TextChunk[]): ReadingSect
       Number.isInteger(chapter.level) && chapter.level >= 0 ? Math.min(minimum, chapter.level) : minimum, Infinity);
     starts.unshift({ id, title: '文件开头', offset: 0, level: Number.isFinite(rootLevel) ? rootLevel : 0 });
   }
+  // Section bounds may point beyond the last visible chunk when a trailing
+  // section contains only hidden metadata. Unlike bookmarks, do not clamp it.
+  const sectionBoundary = (offset: number) => offset >= chunks[chunks.length - 1].end
+    ? chunks.length : findChunkAtOffset(chunks, offset);
   return starts.map((chapter, index) => {
     const endOffset = starts[index + 1]?.offset ?? book.text.length;
     return {
       ...chapter,
-      startChunk: findChunkAtOffset(chunks, chapter.offset),
-      endChunk: index + 1 < starts.length ? findChunkAtOffset(chunks, endOffset) : chunks.length,
+      startChunk: sectionBoundary(chapter.offset),
+      endChunk: sectionBoundary(endOffset),
       endOffset,
     };
-  });
+  }).filter(section => section.startChunk < section.endChunk);
 }
 
 function renderRecord(record: Configuration): string {

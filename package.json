@@ -6,6 +6,7 @@
   "scripts": {
     "postinstall": "node scripts/copy-pdf-assets.mjs",
     "dev": "vite --host 127.0.0.1",
+    "test": "node --test scripts/reading-metadata.test.mjs",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1"
   },

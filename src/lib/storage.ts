@@ -137,6 +137,7 @@ export const defaultSettings: ReaderSettings = {
   ...DEFAULT_READING_KEYS,
   bodyLength: DEFAULT_BODY_LENGTH,
   workInterval: DEFAULT_WORK_INTERVAL,
+  hideMetadata: true,
   showChapterTitles: false,
   showOutput: true,
   showSidebar: true,
@@ -156,6 +157,7 @@ export function readSettings(): ReaderSettings {
       workInterval: normalizeWorkInterval(saved.workInterval ?? (saved.layoutVersion === 2
         ? saved.density === 'extra-sparse' ? 56 : saved.density === 'sparse' ? 32 : DEFAULT_WORK_INTERVAL
         : DEFAULT_WORK_INTERVAL)),
+      hideMetadata: saved.hideMetadata !== false,
       showChapterTitles: saved.showChapterTitles === true,
       showOutput: saved.showOutput !== false,
       showSidebar: saved.showSidebar !== false,

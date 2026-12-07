@@ -1,4 +1,7 @@
+import { findReadingMetadataRanges, type SourceRange } from './reading-metadata';
+
 export interface BookSearchOptions {
+  hideMetadata: boolean;
   caseSensitive: boolean;
   ignoreWhitespace: boolean;
   /** Match PDF presentation glyphs without changing the original book text. */
@@ -14,6 +17,8 @@ export interface BookSearchIndex {
   readonly options: Readonly<BookSearchOptions>;
   /** Present only when normalization changes character positions. */
   readonly offsets: Uint32Array | null;
+  /** Source metadata is retained in storage but omitted from reading and search. */
+  readonly ignoredRanges: readonly SourceRange[];
 }
 
 export const MAX_SEARCH_MATCHES = 10_000;
@@ -47,6 +52,7 @@ function normalizeQuery(text: string, options: Readonly<BookSearchOptions>): str
 /** Build once per document/options; searching never depends on rendered chunks. */
 export function prepareBookSearch(source: string, options: Partial<BookSearchOptions> = {}): BookSearchIndex {
   const resolved: BookSearchOptions = {
+    hideMetadata: options.hideMetadata ?? true,
     caseSensitive: options.caseSensitive ?? false,
     ignoreWhitespace: options.ignoreWhitespace ?? false,
     normalizeCompatibility: options.normalizeCompatibility ?? false,
@@ -56,9 +62,10 @@ export function prepareBookSearch(source: string, options: Partial<BookSearchOpt
     ? foldCompatibility(source, () => { compatibilityChangesLength = true; }) : source;
   const folded = resolved.caseSensitive ? compatible : foldCase(compatible);
   const normalized = resolved.ignoreWhitespace ? folded.replace(/\s+/gu, '') : folded;
+  const ignoredRanges = resolved.hideMetadata ? findReadingMetadataRanges(source) : [];
   const samePositions = !compatibilityChangesLength && folded.length === source.length;
   if (samePositions && normalized.length === folded.length) {
-    return { source, normalized, options: resolved, offsets: null };
+    return { source, normalized, options: resolved, offsets: null, ignoredRanges };
   }
 
   // One four-byte source offset per normalized UTF-16 unit. No per-character
@@ -87,7 +94,7 @@ export function prepareBookSearch(source: string, options: Partial<BookSearchOpt
       position += point.length;
     }
   }
-  return { source, normalized, options: resolved, offsets };
+  return { source, normalized, options: resolved, offsets, ignoredRanges };
 }
 
 function isCharacterBoundary(text: string, offset: number): boolean {
@@ -104,6 +111,7 @@ export function searchBook(index: BookSearchIndex, query: string, limit = MAX_SE
   if (!needle) return { matches, truncated: false };
   const maximum = Number.isFinite(limit) ? Math.max(0, Math.min(MAX_SEARCH_MATCHES, Math.floor(limit))) : MAX_SEARCH_MATCHES;
   let cursor = 0;
+  let ignoredCursor = 0;
   while (cursor <= index.normalized.length - needle.length) {
     const found = index.normalized.indexOf(needle, cursor);
     if (found < 0) break;
@@ -115,6 +123,14 @@ export function searchBook(index: BookSearchIndex, query: string, limit = MAX_SE
     const from = index.offsets?.[found] ?? found;
     const last = index.offsets?.[end - 1];
     const to = last === undefined ? end : last + (index.source.codePointAt(last)! > 0xffff ? 2 : 1);
+    // Matches and ignored ranges are ordered in original-source coordinates.
+    // Skip hidden hits before applying the cap so boilerplate cannot consume it.
+    while (ignoredCursor < index.ignoredRanges.length && index.ignoredRanges[ignoredCursor].to <= from) ignoredCursor++;
+    const ignored = index.ignoredRanges[ignoredCursor];
+    if (ignored && ignored.from < to) {
+      cursor = found + 1;
+      continue;
+    }
     const previous = matches.at(-1);
     if (!previous || previous.from !== from || previous.to !== to) {
       if (matches.length >= maximum) return { matches, truncated: true };

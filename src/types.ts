@@ -79,6 +79,7 @@ export interface ReaderSettings {
   previousReadingKey: string;
   bodyLength: number;
   workInterval: number;
+  hideMetadata: boolean;
   showChapterTitles: boolean;
   showOutput: boolean;
   showSidebar: boolean;

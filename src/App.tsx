@@ -87,13 +87,14 @@ export default function App() {
   const activeFormat = activeFile?.displayFormat ?? settings.displayFormat;
   const importTarget = workspaceFiles.find(file => file.id === importTargetId);
   const openFiles = workspace.openFileIds.map(id => workspaceFiles.find(file => file.id === id)).filter((file): file is WorkspaceFileNode => !!file);
-  const chunkCache = useRef<{ book: Book; bodyLength: number; chunks: TextChunk[] } | null>(null);
-  const chunksFor = useCallback((source: Book, bodyLength: number) => {
+  const chunkCache = useRef<{ book: Book; bodyLength: number; hideMetadata: boolean; chunks: TextChunk[] } | null>(null);
+  const chunksFor = useCallback((source: Book, bodyLength: number, hideMetadata: boolean) => {
     const cached = chunkCache.current;
     if (cached && cached.book.id === source.id && cached.book.text === source.text
-      && cached.book.chapters === source.chapters && cached.bodyLength === bodyLength) return cached.chunks;
-    const result = chunkBook(source, bodyLength);
-    chunkCache.current = { book: source, bodyLength, chunks: result };
+      && cached.book.chapters === source.chapters && cached.bodyLength === bodyLength
+      && cached.hideMetadata === hideMetadata) return cached.chunks;
+    const result = chunkBook(source, bodyLength, hideMetadata);
+    chunkCache.current = { book: source, bodyLength, hideMetadata, chunks: result };
     return result;
   }, []);
   parkedRef.current = parked;
@@ -109,7 +110,7 @@ export default function App() {
     const source = allBooks.find(item => item.id === file.bookId);
     return source ? [{ file, source }] : [];
   });
-  const chunks = useMemo(() => chunksFor(book, settings.bodyLength), [book.id, book.text, book.chapters, settings.bodyLength, chunksFor]);
+  const chunks = useMemo(() => chunksFor(book, settings.bodyLength, settings.hideMetadata), [book.id, book.text, book.chapters, settings.bodyLength, settings.hideMetadata, chunksFor]);
   const chunksRef = useRef(chunks);
   chunksRef.current = chunks;
   const sections = useMemo(() => getReadingSections(book, chunks), [book, chunks]);
@@ -129,14 +130,14 @@ export default function App() {
   const minimumGap = gapRef.current;
   const readingModel = useMemo(() => buildDocument(book, chunks, { start: windowStart, count: WINDOW_SIZE, rangeStart, rangeEnd, minGapLines: minimumGap, workInterval: settings.workInterval, format: activeFormat }), [book.id, chunks, windowStart, rangeStart, rangeEnd, minimumGap, settings.workInterval, activeFormat]);
   const auxiliaryModel = useMemo<DocumentModel>(() => ({
-    text: JSON.stringify(activeTab === 'settings' ? { editor: { fontSize: settings.fontSize, wordWrap: 'on', displayFormat: activeFormat }, workspace: { storage: 'local', sampleLength: settings.bodyLength, recordSpacing: settings.workInterval, outlineLabels: settings.showChapterTitles ? 'title' : 'symbol' } } : templateData.data.list.find(item => item.id === '114761')?.input_schema, null, 2),
+    text: JSON.stringify(activeTab === 'settings' ? { editor: { fontSize: settings.fontSize, wordWrap: 'on', displayFormat: activeFormat, hideMetadata: settings.hideMetadata }, workspace: { storage: 'local', sampleLength: settings.bodyLength, recordSpacing: settings.workInterval, outlineLabels: settings.showChapterTitles ? 'title' : 'symbol' } } : templateData.data.list.find(item => item.id === '114761')?.input_schema, null, 2),
     format: 'json',
     slots: [], parkingZones: [], windowStart: 0, windowEnd: 0, totalChunks: 0,
-  }), [activeTab, settings.fontSize, activeFormat, settings.bodyLength, settings.workInterval, settings.showChapterTitles]);
+  }), [activeTab, settings.fontSize, activeFormat, settings.bodyLength, settings.workInterval, settings.hideMetadata, settings.showChapterTitles]);
   const emptyModel = useMemo<DocumentModel>(() => ({ text: '', format: activeFormat, slots: [], parkingZones: [], windowStart: 0, windowEnd: 0, totalChunks: 0 }), [activeFormat]);
   const model = boundBook ? readingModel : activeFile?.template ? auxiliaryModel : emptyModel;
   const documentKey = JSON.stringify(activeTab === 'reader'
-    ? [activeFile?.id, book.id, activeTab, activeFormat, model.windowStart, model.windowEnd, rangeStart, rangeEnd, settings.bodyLength, settings.workInterval, minimumGap]
+    ? [activeFile?.id, book.id, activeTab, activeFormat, model.windowStart, model.windowEnd, rangeStart, rangeEnd, settings.bodyLength, settings.workInterval, settings.hideMetadata, minimumGap]
     : [activeFile?.id, book.id, activeTab]);
   const currentChunk = Math.max(rangeStart, Math.min(rangeEnd - 1, findChunkAtOffset(chunks, sourceOffset)));
   const chapterItems = useMemo(() => sections.map((chapter, index) => ({ chapter, index, alias: 'section_' + String(index + 1).padStart(3, '0'), searchTitle: chapter.title.toLocaleLowerCase() })), [sections]);
@@ -252,6 +253,7 @@ export default function App() {
   }, [book.id, chunks, history, historyIndex, readingModel.windowStart, readingModel.windowEnd]);
   const documentSearch = useDocumentSearch({
     documentId: `${activeFile?.id}:${book.id}`, text: book.text, pdf: book.format === 'pdf',
+    hideMetadata: settings.hideMetadata,
     enabled: !!boundBook && !editorStatus.editing && !parked, position: sourceOffset,
     onNavigate: match => {
       editor.current?.cancelReadingSteps();
@@ -290,10 +292,11 @@ export default function App() {
       ...(update.workInterval !== undefined ? { workInterval: normalizeWorkInterval(update.workInterval) } : {}),
     };
     const nextLength = normalized.bodyLength ?? settings.bodyLength;
-    const repartition = nextLength !== settings.bodyLength;
+    const nextHideMetadata = normalized.hideMetadata ?? settings.hideMetadata;
+    const repartition = nextLength !== settings.bodyLength || nextHideMetadata !== settings.hideMetadata;
     // Compute new indices before rendering the new segments, so even a later
     // chapter never renders against the previous partition's chapter bounds.
-    const nextChunks = repartition ? chunksFor(book, nextLength) : chunks;
+    const nextChunks = repartition ? chunksFor(book, nextLength, nextHideMetadata) : chunks;
     editor.current?.cancelReadingSteps();
     if (parked) editor.current?.resume();
     // Changes in padding or wrapped line height invalidate pixel anchors.
@@ -304,7 +307,7 @@ export default function App() {
       setWindowStart(Math.max(0, index - 5));
     }
     const rhythmChanged = normalized.bodyLength !== undefined || normalized.workInterval !== undefined;
-    setNavigation({ key: sequence.current++, chunkIndex: index, sourceOffset: offset, mode: 'read', restoreTop: normalized.displayFormat !== undefined || rhythmChanged });
+    setNavigation({ key: sequence.current++, chunkIndex: index, sourceOffset: offset, mode: 'read', restoreTop: normalized.displayFormat !== undefined || rhythmChanged || normalized.hideMetadata !== undefined });
     if (normalized.displayFormat !== undefined && activeFile) {
       updateWorkspace(previous => ({ ...previous, nodes: previous.nodes.map(node => node.id === activeFile.id && node.kind === 'file' ? { ...node, displayFormat: normalized.displayFormat! } : node) }));
     }

@@ -161,6 +161,17 @@ export function ReaderSettingsPanel({ settings, onChange, onShortcutChange, onCo
           <FormatSelect value={settings.displayFormat} onChange={displayFormat => onChange({ displayFormat })} />
         </div>
         <label className="settings-row">
+          <span><strong>隐藏发布信息</strong><small id="hide-metadata-hint">阅读和搜索时跳过作者与发布、更新日期组成的信息块；关闭后显示完整原文。</small></span>
+          <input
+            type="checkbox"
+            className="toggle"
+            aria-label="隐藏发布信息"
+            aria-describedby="hide-metadata-hint"
+            checked={settings.hideMetadata}
+            onChange={event => onChange({ hideMetadata: event.target.checked })}
+          />
+        </label>
+        <label className="settings-row">
           <span><strong>文字大小</strong><small>正文与周围工作内容使用相同字号</small></span>
           <span className="font-setting">
             <input

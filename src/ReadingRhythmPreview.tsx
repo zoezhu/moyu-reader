@@ -36,10 +36,10 @@ const sampleBook: Book = {
 const PREVIEW_FONT_SIZE = 13;
 
 export function ReadingRhythmPreview({ settings }: { settings: ReaderSettings }) {
-  const { bodyLength, workInterval, displayFormat, colorTheme } = settings;
-  const model = useMemo(() => buildDocument(sampleBook, chunkBook(sampleBook, bodyLength), {
+  const { bodyLength, workInterval, displayFormat, colorTheme, hideMetadata } = settings;
+  const model = useMemo(() => buildDocument(sampleBook, chunkBook(sampleBook, bodyLength, hideMetadata), {
     count: 4, minGapLines: 0, workInterval, format: displayFormat,
-  }), [bodyLength, workInterval, displayFormat]);
+  }), [bodyLength, workInterval, displayFormat, hideMetadata]);
   const lengths = model.slots.map(slot => Array.from(sampleText.slice(slot.sourceStart, slot.sourceEnd)).length);
   const gaps = model.slots.slice(1).map((slot, index) => slot.line - (model.slots[index].endLine ?? model.slots[index].line) - 1);
   const host = useRef<HTMLDivElement>(null);

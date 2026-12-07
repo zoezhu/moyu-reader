@@ -5,6 +5,7 @@ interface Options {
   documentId: string;
   text: string;
   pdf: boolean;
+  hideMetadata: boolean;
   enabled: boolean;
   position: number;
   onNavigate: (match: BookSearchMatch) => void;
@@ -20,7 +21,7 @@ interface SearchState {
 const EMPTY_RESULTS: BookSearchResult = { matches: [], truncated: false };
 
 /** Search original text, independent of chapters, display formats and windowing. */
-export function useDocumentSearch({ documentId, text, pdf, enabled, position, onNavigate }: Options) {
+export function useDocumentSearch({ documentId, text, pdf, hideMetadata, enabled, position, onNavigate }: Options) {
   const defaults = useMemo<SearchState>(() => ({ documentId, open: false, query: '',
     caseSensitive: false, ignoreWhitespace: pdf, focusKey: 0 }), [documentId, pdf]);
   const [stored, setStored] = useState(defaults);
@@ -37,9 +38,9 @@ export function useDocumentSearch({ documentId, text, pdf, enabled, position, on
     let index: ReturnType<typeof prepareBookSearch> | undefined;
     return () => index ??= prepareBookSearch(text, {
       caseSensitive: state.caseSensitive, ignoreWhitespace: state.ignoreWhitespace,
-      normalizeCompatibility: pdf,
+      normalizeCompatibility: pdf, hideMetadata,
     });
-  }, [documentId, text, pdf, state.caseSensitive, state.ignoreWhitespace]);
+  }, [documentId, text, pdf, hideMetadata, state.caseSensitive, state.ignoreWhitespace]);
   const result = useMemo(() => {
     const hasQuery = state.ignoreWhitespace ? /\S/u.test(deferredQuery) : deferredQuery.length > 0;
     return isOpen && hasQuery ? searchBook(getIndex(), deferredQuery) : EMPTY_RESULTS;
